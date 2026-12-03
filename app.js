@@ -716,84 +716,348 @@ function logUserActivity() {
 
 
 // ==========================================
-// 2. PRINTER ENGINE MURNI ESC/POS (ROBUST BLE)
+// 2. PRINTER ENGINE MURNI ESC/POS (UNIVERSAL BLE)
 // ==========================================
+const PRINTER_SERVICE_UUIDS = [
+    0x18F0,
+    "000018f0-0000-1000-8000-00805f9b34fb",
+    "0000ff00-0000-1000-8000-00805f9b34fb",
+    "0000ffe0-0000-1000-8000-00805f9b34fb",
+    "0000ae30-0000-1000-8000-00805f9b34fb",
+    "0000fee7-0000-1000-8000-00805f9b34fb",
+    "49535343-fe7d-4ae5-8fa9-9fafd205e455",
+    "e7810a71-73ae-499d-8c15-faa9aef0c3f2",
+    "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f"
+];
 
-// Helper function to handle the actual GATT connection process
-async function connectToGatt(device) {
-    const btn = document.getElementById("btn-printer"); 
-    if(btn) { btn.innerText = "🖨️ Printer: Menghubungkan..."; btn.style.background = "#f39c12"; }
-    
-    const server = await device.gatt.connect(); 
-    const service = await server.getPrimaryService(0x18F0);
-    btCharacteristic = await service.getCharacteristic(0x2AF1);
-    
-    if(btn) { btn.innerText = "🖨️ Printer: Terhubung"; btn.style.background = "#2ecc71"; }
+let btConnectPromise = null;
+let btReconnectTimer = null;
+let btManualDisconnect = false;
+let btIsPrinting = false;
+
+function updatePrinterButtonUI(state, deviceName = "") {
+    const btn = document.getElementById("btn-printer");
+    if (!btn) return;
+    const shortName = deviceName ? deviceName.substring(0, 10) : "";
+
+    if (state === "connected") {
+        btn.innerText = shortName ? `🖨️ ${shortName}` : "🖨️ Printer: Siap";
+        btn.style.background = "#2ecc71";
+        btn.style.borderColor = "#2ecc71";
+    } else if (state === "connecting") {
+        btn.innerText = "🖨️ Menghubungkan...";
+        btn.style.background = "#f39c12";
+        btn.style.borderColor = "#f39c12";
+    } else if (state === "reconnecting") {
+        btn.innerText = "🖨️ Sambung Ulang...";
+        btn.style.background = "#e67e22";
+        btn.style.borderColor = "#e67e22";
+    } else {
+        btn.innerText = "🖨️ Printer: Offline";
+        btn.style.background = "#bdc3c7";
+        btn.style.borderColor = "#bdc3c7";
+    }
 }
 
-// Background listener that fires when the OS drops the connection
-async function onDisconnected(event) {
-    let device = event.target;
-    const btn = document.getElementById("btn-printer"); 
-    if(btn) { btn.innerText = "🖨️ Printer: Terputus (Menghubungkan ulang...)"; btn.style.background = "#e74c3c"; }
-    
-    console.log("Bluetooth terputus. Mencoba reconnect otomatis...");
-    
-    // Wait 2 seconds, then try to reconnect automatically in the background
-    setTimeout(async () => {
+function encodeEscPos(text) {
+    const clean = String(text || "")
+        .replace(/[•●]/g, "-")
+        .replace(/→/g, "->")
+        .replace(/[^\x00-\x7F]/g, "");
+    const bytes = new Uint8Array(clean.length);
+    for (let i = 0; i < clean.length; i++) {
+        bytes[i] = clean.charCodeAt(i) & 0x7F;
+    }
+    return bytes;
+}
+
+async function discoverWritableCharacteristic(server) {
+    // 1. Jalur cepat: Printer standar 0x18F0 -> 0x2AF1
+    try {
+        const stdSvc = await server.getPrimaryService(0x18F0);
+        const stdChar = await stdSvc.getCharacteristic(0x2AF1);
+        if (stdChar) return stdChar;
+    } catch (e) {}
+
+    // 2. Jalur universal: Cari semua service & characteristic yang bisa ditulis
+    let services = [];
+    try {
+        services = await server.getPrimaryServices();
+    } catch (e) {
+        for (const uuid of PRINTER_SERVICE_UUIDS) {
+            try {
+                const svc = await server.getPrimaryService(uuid);
+                if (svc) services.push(svc);
+            } catch (err) {}
+        }
+    }
+
+    let fallbackWriteChar = null;
+    for (const svc of services) {
+        try {
+            const chars = await svc.getCharacteristics();
+            for (const c of chars) {
+                if (c.properties && c.properties.writeWithoutResponse) return c;
+                if (c.properties && c.properties.write && !fallbackWriteChar) fallbackWriteChar = c;
+            }
+        } catch (e) {}
+    }
+    if (fallbackWriteChar) return fallbackWriteChar;
+    throw new Error("Perangkat ini bukan printer thermal BLE (tidak ditemukan jalur tulis).");
+}
+
+function connectWithTimeout(gatt, ms = 10000) {
+    return Promise.race([
+        gatt.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT")), ms))
+    ]);
+}
+
+async function connectToGatt(device) {
+    if (!device) throw new Error("Perangkat printer tidak ditemukan.");
+    if (btConnectPromise) return btConnectPromise;
+
+    clearTimeout(btReconnectTimer);
+    btManualDisconnect = false;
+    updatePrinterButtonUI("connecting");
+
+    btConnectPromise = (async () => {
+        try {
+            const server = await connectWithTimeout(device.gatt, 10000);
+            const char = await discoverWritableCharacteristic(server);
+            btCharacteristic = char;
+            try {
+                localStorage.setItem("griya_last_printer_id", device.id || "");
+                localStorage.setItem("griya_last_printer_name", device.name || "Printer");
+            } catch (e) {}
+            updatePrinterButtonUI("connected", device.name);
+            return char;
+        } catch (err) {
+            btCharacteristic = null;
+            updatePrinterButtonUI("offline");
+            throw err;
+        } finally {
+            btConnectPromise = null;
+        }
+    })();
+
+    return btConnectPromise;
+}
+
+function onDisconnected(event) {
+    const device = event.target;
+    btCharacteristic = null;
+    if (btManualDisconnect || device !== btDevice) {
+        updatePrinterButtonUI("offline");
+        return;
+    }
+
+    updatePrinterButtonUI("reconnecting");
+    clearTimeout(btReconnectTimer);
+    btReconnectTimer = setTimeout(async () => {
+        if (btManualDisconnect || !btDevice || btDevice !== device) return;
         try {
             await connectToGatt(device);
-            console.log("Auto-reconnect berhasil!");
-        } catch (error) {
-            console.log("Auto-reconnect gagal. Akan dicoba lagi saat checkout.");
-            if(btn) { btn.innerText = "🖨️ Printer: Offline"; btn.style.background = "#bdc3c7"; }
+        } catch (err) {
+            updatePrinterButtonUI("offline");
         }
     }, 2000);
 }
 
-window.connectBluetoothPrinter = async function() {
+window.tryAutoReconnectPrinter = async function() {
+    if (!navigator.bluetooth || typeof navigator.bluetooth.getDevices !== "function") return;
+    const savedId = localStorage.getItem("griya_last_printer_id");
+    if (!savedId) return;
     try {
-        // We only need to request the device ONCE via user click
-        if (!btDevice) {
-            btDevice = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x18F0] }], optionalServices: [0x18F0] });
-            // Add the listener so we know if it drops
-            btDevice.addEventListener('gattserverdisconnected', onDisconnected);
-        }
-        
+        const devices = await navigator.bluetooth.getDevices();
+        const matched = devices.find(d => d.id === savedId);
+        if (!matched) return;
+        btDevice = matched;
+        btDevice.removeEventListener('gattserverdisconnected', onDisconnected);
+        btDevice.addEventListener('gattserverdisconnected', onDisconnected);
         await connectToGatt(btDevice);
-    } catch (err) { 
-        alert("Gagal terhubung ke printer Bluetooth. Pastikan printer menyala."); 
-        console.error(err);
+    } catch (e) {
+        updatePrinterButtonUI("offline");
     }
 };
 
-async function sendToPrinter(payloadUint8) {
-    // 1. Check if we have ever paired a device
-    if (!btDevice) { 
-        alert("Printer belum pernah dipasangkan! Klik tombol Printer di menu atas."); 
-        return; 
+window.disconnectBluetoothPrinter = function() {
+    btManualDisconnect = true;
+    clearTimeout(btReconnectTimer);
+    if (btDevice) {
+        try {
+            btDevice.removeEventListener('gattserverdisconnected', onDisconnected);
+            if (btDevice.gatt && btDevice.gatt.connected) btDevice.gatt.disconnect();
+        } catch (e) {}
+    }
+    btDevice = null;
+    btCharacteristic = null;
+    updatePrinterButtonUI("offline");
+    const m = document.getElementById("printer-control-modal");
+    if (m) m.classList.add("hidden");
+};
+
+window.pairNewBluetoothPrinter = async function() {
+    const m = document.getElementById("printer-control-modal");
+    if (m) m.classList.add("hidden");
+
+    if (!navigator.bluetooth) {
+        return alert("⚠️ Browser ini tidak mendukung Printer Bluetooth.\n\nGunakan Google Chrome di Android/Windows (iPhone/Safari & Firefox tidak mendukung Web Bluetooth).");
+    }
+    if (btConnectPromise) return;
+
+    // Putuskan perangkat lama secara bersih jika ada
+    if (btDevice) {
+        btManualDisconnect = true;
+        clearTimeout(btReconnectTimer);
+        try {
+            btDevice.removeEventListener('gattserverdisconnected', onDisconnected);
+            if (btDevice.gatt && btDevice.gatt.connected) btDevice.gatt.disconnect();
+        } catch (e) {}
+        btDevice = null;
+        btCharacteristic = null;
     }
 
-    // 2. JUST-IN-TIME RECONNECTION: If it dropped, wake it back up BEFORE printing
-    if (!btDevice.gatt.connected) {
-        console.log("Koneksi terputus sesaat sebelum print. Membangunkan printer...");
+    try {
+        const selected = await navigator.bluetooth.requestDevice({
+            acceptAllDevices: true,
+            optionalServices: PRINTER_SERVICE_UUIDS
+        });
+        btDevice = selected;
+        btDevice.addEventListener('gattserverdisconnected', onDisconnected);
+        await connectToGatt(btDevice);
+        alert(`✅ Printer terhubung: ${btDevice.name || "Bluetooth Printer"}`);
+    } catch (err) {
+        updatePrinterButtonUI("offline");
+        if (err && (err.name === "NotFoundError" || err.name === "AbortError")) return; // Kasir menekan Batal
+        btDevice = null;
+        btCharacteristic = null;
+        const msg = err && err.message === "TIMEOUT"
+            ? "Koneksi timeout (terlalu lama).\n\nPastikan:\n1. Printer menyala & dekat.\n2. Printer tidak sedang tersambung ke HP/Tablet lain.\n3. Bluetooth & Lokasi (GPS) HP aktif."
+            : `Gagal terhubung ke printer.\n\nDetail: ${err && err.message ? err.message : err}\n\nTips: Matikan & nyalakan ulang printer, pastikan tidak tersambung ke perangkat lain.`;
+        alert("⚠️ " + msg);
+    }
+};
+
+window.openPrinterControlModal = function() {
+    let modal = document.getElementById("printer-control-modal");
+    if (!modal) {
+        modal = document.createElement("div");
+        modal.id = "printer-control-modal";
+        modal.className = "modal-overlay hidden";
+        modal.innerHTML = `
+            <div class="modal-content" style="max-width:360px; text-align:center;">
+                <h2 style="margin-top:0; color:#2c3e50;">🖨️ Pengaturan Printer</h2>
+                <div id="printer-modal-status" style="background:#eafaf1; border:1px solid #a9dfbf; color:#1e8449; padding:12px; border-radius:8px; font-weight:bold; margin-bottom:15px;">Terhubung</div>
+                <div style="display:flex; flex-direction:column; gap:10px;">
+                    <button type="button" onclick="window.testPrintBluetooth()" style="padding:13px; border:none; border-radius:8px; background:#27ae60; color:white; font-weight:bold; font-size:14px; cursor:pointer;">🧾 Tes Cetak Struk</button>
+                    <button type="button" onclick="window.pairNewBluetoothPrinter()" style="padding:13px; border:none; border-radius:8px; background:#2980b9; color:white; font-weight:bold; font-size:14px; cursor:pointer;">🔄 Ganti / Scan Printer Lain</button>
+                    <button type="button" onclick="window.disconnectBluetoothPrinter()" style="padding:13px; border:none; border-radius:8px; background:#e74c3c; color:white; font-weight:bold; font-size:14px; cursor:pointer;">🔌 Putuskan Koneksi</button>
+                    <button type="button" onclick="document.getElementById('printer-control-modal').classList.add('hidden')" style="padding:12px; border:none; border-radius:8px; background:#ecf0f1; color:#2c3e50; font-weight:bold; font-size:14px; cursor:pointer;">Tutup</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+    }
+    const statusBox = document.getElementById("printer-modal-status");
+    const isConn = !!(btDevice && btDevice.gatt && btDevice.gatt.connected && btCharacteristic);
+    if (statusBox) {
+        const pName = (btDevice && btDevice.name) || "Bluetooth Printer";
+        statusBox.innerText = isConn ? `🟢 Terhubung: ${pName}` : `🟠 Terputus: ${pName}`;
+        statusBox.style.background = isConn ? "#eafaf1" : "#fef9e7";
+        statusBox.style.color = isConn ? "#1e8449" : "#856404";
+        statusBox.style.borderColor = isConn ? "#a9dfbf" : "#f9e79f";
+    }
+    modal.classList.remove("hidden");
+};
+
+window.connectBluetoothPrinter = async function() {
+    if (!navigator.bluetooth) {
+        return alert("⚠️ Browser ini tidak mendukung Printer Bluetooth.\n\nGunakan Google Chrome di Android/Windows (iPhone/Safari tidak mendukung Web Bluetooth).");
+    }
+    if (btConnectPromise) return;
+
+    // Jika sudah terhubung -> buka menu cepat (Tes Print / Ganti / Putuskan)
+    if (btDevice && btDevice.gatt && btDevice.gatt.connected && btCharacteristic) {
+        window.openPrinterControlModal();
+        return;
+    }
+
+    // Jika pernah tersambung tapi terputus -> coba bangun ulang cepat; jika gagal tawarkan scan baru
+    if (btDevice) {
         try {
             await connectToGatt(btDevice);
-        } catch (e) {
-            alert("Printer gagal dibangunkan. Pastikan mesin kasir dekat dengan printer dan modul menyala.");
-            const btn = document.getElementById("btn-printer"); 
-            if(btn) { btn.innerText = "🖨️ Printer: Offline"; btn.style.background = "#bdc3c7"; }
+            alert(`✅ Printer tersambung kembali: ${btDevice.name || "Bluetooth Printer"}`);
+            return;
+        } catch (err) {
+            if (confirm(`Gagal menyambung ulang ke "${btDevice.name || "Printer lama"}".\n\nIngin pilih / scan printer Bluetooth baru?`)) {
+                await window.pairNewBluetoothPrinter();
+            }
             return;
         }
     }
 
-    // 3. Proceed with printing chunks
-    if (!btCharacteristic) return;
-    const chunkSize = 20; 
+    // Belum pernah dipasangkan -> langsung buka scan Bluetooth
+    await window.pairNewBluetoothPrinter();
+};
+
+window.testPrintBluetooth = async function() {
+    const CMD_INIT = "\x1B\x40", CMD_CENTER = "\x1B\x61\x01", CMD_LEFT = "\x1B\x61\x00", CMD_BOLD_ON = "\x1B\x45\x01", CMD_BOLD_OFF = "\x1B\x45\x00", CMD_CUT = "\x1D\x56\x41\x10";
+    const pName = (btDevice && btDevice.name) || "Bluetooth Printer";
+    let text = CMD_INIT + CMD_CENTER + CMD_BOLD_ON + "GRIYA LAUNDRY POS\n" + CMD_BOLD_OFF;
+    text += "TES PRINTER BERHASIL!\n";
+    text += "--------------------------------\n" + CMD_LEFT;
+    text += "Printer : " + pName + "\n";
+    text += "Outlet  : " + window.getActiveOutlet() + "\n";
+    text += "Waktu   : " + formatWIB(new Date().toISOString()) + "\n";
+    text += "--------------------------------\n\n\n" + CMD_CUT;
+    try {
+        await sendToPrinter(encodeEscPos(text));
+        alert("✅ Tes cetak berhasil dikirim ke printer!");
+    } catch (err) {
+        alert("⚠️ Tes cetak gagal: " + (err && err.message ? err.message : err));
+    }
+};
+
+async function writeChunksToCharacteristic(char, payloadUint8) {
+    const chunkSize = 20;
+    const useNoResp = !!(char.properties && char.properties.writeWithoutResponse && typeof char.writeValueWithoutResponse === "function");
     for (let i = 0; i < payloadUint8.length; i += chunkSize) {
         const chunk = payloadUint8.slice(i, i + chunkSize);
-        await btCharacteristic.writeValue(chunk); 
-        await new Promise(r => setTimeout(r, 10)); 
+        if (useNoResp) {
+            await char.writeValueWithoutResponse(chunk);
+        } else if (typeof char.writeValueWithResponse === "function") {
+            await char.writeValueWithResponse(chunk);
+        } else {
+            await char.writeValue(chunk);
+        }
+        await new Promise(r => setTimeout(r, 20));
+    }
+}
+
+async function sendToPrinter(payloadUint8) {
+    if (!btDevice) {
+        throw new Error("Printer belum dihubungkan. Klik tombol 🖨️ Printer di menu atas.");
+    }
+    if (btIsPrinting) {
+        throw new Error("Printer sedang mencetak struk sebelumnya. Tunggu sebentar.");
+    }
+
+    btIsPrinting = true;
+    try {
+        if (!btDevice.gatt.connected || !btCharacteristic) {
+            await connectToGatt(btDevice);
+        }
+        try {
+            await writeChunksToCharacteristic(btCharacteristic, payloadUint8);
+        } catch (firstErr) {
+            // Coba bangun & kirim ulang 1x jika koneksi sempat drop sesaat
+            btCharacteristic = null;
+            await connectToGatt(btDevice);
+            await writeChunksToCharacteristic(btCharacteristic, payloadUint8);
+        }
+    } finally {
+        btIsPrinting = false;
     }
 }
 
@@ -978,7 +1242,7 @@ window.buildEscPosReceipt = async function(orderId, order, deposit, remaining, p
 
 
 
-    const encoder = new TextEncoder(); await sendToPrinter(encoder.encode(receipt));
+    await sendToPrinter(encodeEscPos(receipt));
 
 };
 
@@ -1073,7 +1337,7 @@ window.buildShiftReportReceipt = async function(data) {
 
     r += "\n\n\n\n" + CMD_CUT;
 
-    const encoder = new TextEncoder(); await sendToPrinter(encoder.encode(r));
+    await sendToPrinter(encodeEscPos(r));
 
 };
 
@@ -2893,12 +3157,12 @@ window.finalizeOrder = async function(shouldPrint) {
         }
         
         if (shouldPrint) {
-            if (typeof window.buildEscPosReceipt === "function" && typeof btCharacteristic !== "undefined" && btCharacteristic) {
+            if (typeof window.buildEscPosReceipt === "function" && (btDevice || btCharacteristic)) {
                 try {
                     await window.buildEscPosReceipt(orderPayload.orderId, orderPayload, (cash + qris + transfer + totalPiutang), 0, payMethod, newPoints, newFree);
                     alert("✅ Order berhasil direkam & dicetak!");
-                } catch (e) { alert("⚠️ Printer tidak merespons, namun order BERHASIL direkam."); }
-            } else { alert("⚠️ Printer Bluetooth belum terhubung! Order berhasil direkam."); }
+                } catch (e) { alert("⚠️ Printer gagal mencetak (" + (e && e.message ? e.message : "tidak merespons") + "), namun order BERHASIL direkam.\n\nAnda bisa cetak ulang dari menu Riwayat."); }
+            } else { alert("⚠️ Printer Bluetooth belum terhubung! Order berhasil direkam.\n\nHubungkan printer lalu cetak ulang dari menu Riwayat."); }
         } else { alert("✅ Order berhasil direkam!"); }
 
         window.clearCart(true); 
@@ -3314,9 +3578,9 @@ window.renderHistoryList = function(type) {
             let badge = o.orderStatus === "Voided" ? `<span class="status-badge status-voided">Dibatalkan</span>` : o.orderStatus === "Void Pending" ? `<span class="status-badge status-pending">Menunggu Admin</span>` : `<span class="status-badge status-paid">${o.orderStatus}</span>`;
             let btn = (o.orderStatus !== "Voided" && o.orderStatus !== "Void Pending") ? `<button onclick="window.requestVoid('orders', '${o.orderId}')" style="background:#e74c3c; color:white; border:none; padding:4px 8px; border-radius:4px; font-size:10px; cursor:pointer;">Batalkan</button>` : '';
             let detailBtn = `<button onclick="window.viewOrderDetails('${o.orderId}')" style="background:#f39c12; color:white; border:none; padding:4px 8px; border-radius:4px; cursor:pointer;">👁️</button>`;
+            let printBtn = `<button onclick="window.reprintOrder('${o.orderId}')" style="background:#3498db; color:white; border:none; padding:4px 8px; border-radius:4px; cursor:pointer;">🖨️</button>`;
             
-            return `<div class="history-row"><div style="flex:1;"><strong>${o.orderId}</strong><br><small>${o.customerName}</small><br><span style="margin-top:4px; display:inline-block;">${badge}</span></div><div style="text-align:right;"><strong>Rp ${o.grandTotal.toLocaleString('id-ID')}</strong><br><div style="margin-top:4px; display:flex; gap:4px; justify-content:flex-end;">${detailBtn} ${btn}</div></div></div>`;
-        }).join('');
+            return `<div class="history-row"><div style="flex:1;"><strong>${o.orderId}</strong><br><small>${o.customerName}</small><br><span style="margin-top:4px; display:inline-block;">${badge}</span></div><div style="text-align:right;"><strong>Rp ${o.grandTotal.toLocaleString('id-ID')}</strong><br><div style="margin-top:4px; display:flex; gap:4px; justify-content:flex-end;">${printBtn} ${detailBtn} ${btn}</div></div></div>`;
     
     }else if (type === 'expenses') {
 
@@ -3522,7 +3786,7 @@ window.viewOrderDetails = function(orderId) {
 
 window.reprintOrder = async function(orderId) { 
 
-    if (!btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
+    if (!btDevice && !btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
 
     db.transaction(["orders"], "readonly").objectStore("orders").get(orderId).onsuccess = async (e) => {
 
@@ -3552,7 +3816,7 @@ window.reprintOrder = async function(orderId) {
 
 window.printShiftReportFromHistory = async function(shiftId) { 
 
-    if (!btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
+    if (!btDevice && !btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
 
     const onlineShift = (window.globalRecentShifts || []).find(s => s.shiftId === shiftId);
 
@@ -4857,7 +5121,7 @@ window.triggerEndShift = async function() {
             let finalServerReport = result.data;
             
             // 3. CETAK HASIL PERHITUNGAN SERVER KE PRINTER
-            if (typeof btCharacteristic !== 'undefined' && btCharacteristic && typeof window.buildShiftReportReceipt === "function") {
+            if ((btDevice || btCharacteristic) && typeof window.buildShiftReportReceipt === "function") {
                 try { await window.buildShiftReportReceipt(finalServerReport); } catch (e) {}
             }
 
@@ -5054,6 +5318,7 @@ window.onload = async () => {
 
     checkExpiredShifts();
     window.syncMasterData();
+    if (window.tryAutoReconnectPrinter) window.tryAutoReconnectPrinter();
     
     document.addEventListener("mousedown", function(e) {
         let resBox = document.getElementById('autocomplete-results');
