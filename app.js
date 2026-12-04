@@ -1844,8 +1844,10 @@ window.handleAutocomplete = function(e) {
             if (allMatches.length > 0) {
                 resBox.innerHTML = allMatches.map(m => {
                     let badge = m.isStaffProfile ? `<span style="background:#3498db; color:white; font-size:10px; padding:2px 4px; border-radius:3px; margin-left:5px;">Staff</span>` : "";
+                    let safePhone = String(m.phone || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+                    let safeName = String(m.name || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
                     return `
-                    <div class="autocomplete-item" onclick="window.selectStaffOrMember('${m.phone}', '${m.name}', ${m.isStaffProfile ? 'true' : 'false'})" style="padding: 12px 15px; border-bottom: 1px solid #eef2f3; cursor: pointer; text-align: left; background: #fff; font-size: 15px; z-index: 10000; position:relative;">
+                    <div class="autocomplete-item" onclick="window.selectStaffOrMember('${safePhone}', '${safeName}', ${m.isStaffProfile ? 'true' : 'false'})" style="padding: 12px 15px; border-bottom: 1px solid #eef2f3; cursor: pointer; text-align: left; background: #fff; font-size: 15px; z-index: 10000; position:relative;">
                         <div style="font-weight: bold; color: #2980b9;">${m.phone} ${badge}</div>
                         <div style="font-size: 13px; color: #555; margin-top:2px;">${m.name}</div>
                     </div>
@@ -2391,7 +2393,8 @@ window.openReview = async function() {
         for (let itemName in storedObj) {
             let qtyOwned = Number(storedObj[itemName]) || 0;
             if (qtyOwned > 0 && !itemName.startsWith("_prog_") && !itemName.startsWith("_stamp_") && !promoItemsProcessed.includes(itemName)) {
-                let cartItem = cartAgg[itemName];
+                let matchedCartKey = Object.keys(cartAgg).find(k => k.toLowerCase() === itemName.toLowerCase());
+                let cartItem = matchedCartKey ? cartAgg[matchedCartKey] : null;
                 if (cartItem) {
                     let possibleClaim = Math.min(qtyOwned, Math.floor(cartItem.qty));
                     if (possibleClaim > 0) {
@@ -2867,6 +2870,10 @@ window.finalizeOrder = async function(shouldPrint) {
 
     let tx = db.transaction(["orders"], "readwrite");
     tx.objectStore("orders").add(orderPayload);
+    tx.onerror = tx.onabort = () => {
+        unlockOrder();
+        alert("⚠️ Gagal menyimpan order ke memori lokal. Silakan coba lagi.");
+    };
     
     tx.oncomplete = async () => {
         if (expectedCoinsTotal > 0) {
@@ -2906,16 +2913,14 @@ window.finalizeOrder = async function(shouldPrint) {
         window.renderPiutangTickets(); 
         window.switchWorkspace('new'); 
         window.lockMenu(); 
-        if (window.getPendingSyncItemsCount && window.updatePendingSyncBadge) {
-            window.getPendingSyncItemsCount().then(window.updatePendingSyncBadge);
-        }
         window.runBackgroundSync();
 
         // Buka kembali gembok setelah seluruh proses selesai
         window.isOrderFinalizing = false;
         payBtns.forEach(b => { b.disabled = false; });
     };
-}; // <-- KURUNG PENUTUP FUNGSI finalizeOrder HARUS ADA DI SINI
+};
+
 
 
 window.saveMemberToDB = function(profile) {
@@ -3084,8 +3089,12 @@ window.openSettlement = function(orderId, remainingDue) {
                 }
             };
 
-            activeLaundryTickets = activeLaundryTickets.filter(t => t.orderId !== activeSettlementTicket.orderId);
+            let hasDebt = (Number(activeSettlementTicket.hotelPiutangAmount) || 0) > 0 || (Number(activeSettlementTicket.tamuPiutangAmount) || 0) > 0;
+            if (!hasDebt) {
+                activeLaundryTickets = activeLaundryTickets.filter(t => t.orderId !== activeSettlementTicket.orderId);
+            }
             window.renderActiveTickets(); 
+            window.renderPiutangTickets();
             window.runBackgroundSync();
             activeSettlementTicket = null;
         }
