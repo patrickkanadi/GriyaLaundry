@@ -1,7 +1,7 @@
 const API_URL = "https://script.google.com/macros/s/AKfycbxlnwV3YcT6yxvH-tsi-EmhKx0Uofkek18xgyamYollFdrALjePua4WcLfwrQfy0bYm/exec";
 const DB_NAME = "GriyaLaundry_POS";
 
-const APP_VERSION = 36; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
+const APP_VERSION = 37; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
 const DB_VERSION = 34;
 
 let db;
