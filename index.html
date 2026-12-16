@@ -84,8 +84,7 @@
  
 
         .autocomplete-wrapper { position: relative; flex: 1; }
-
-        #autocomplete-results { position: absolute; top: 100%; left: 0; width: 100%; max-width: 500px; background: white; border: 2px solid #bdc3c7; border-top: none; border-radius: 0 0 8px 8px; max-height: 250px; overflow-y: auto; z-index: 100; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+        #autocomplete-results { position: absolute; top: 100%; left: 0; width: 100%; min-width: 260px; max-width: 500px; background: white; border: 2px solid #bdc3c7; border-top: none; border-radius: 0 0 8px 8px; max-height: 250px; overflow-y: auto; z-index: 100; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
 
         .autocomplete-item { padding: 15px; border-bottom: 1px solid #eee; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
 
@@ -213,13 +212,13 @@
             /* --- KUNCI COMPACT VIEW ---
                Bagi layar jadi 2 kotak (Atas: Menu 55%, Bawah: Keranjang 45%)
                Keduanya scroll masing-masing agar tombol Bayar selalu terlihat! */
-            #main-workspace { flex-direction: column !important; height: 100% !important; overflow: hidden !important; }
+            #main-workspace { flex-direction: column !important; flex: 1 !important; min-height: 0 !important; overflow: hidden !important; }
             
-            #menu-section { flex: 5.5 !important; border-right: none !important; border-bottom: 3px solid #bdc3c7 !important; height: 100% !important; display: flex !important; flex-direction: column !important; }
-            #product-grid { flex: 1 !important; overflow-y: auto !important; align-content: start !important; }
+            #menu-section { flex: 5.5 !important; border-right: none !important; border-bottom: 3px solid #bdc3c7 !important; min-height: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }
+            #product-grid { flex: 1 !important; min-height: 0 !important; overflow-y: auto !important; align-content: start !important; }
             
-            #cart-section { flex: 4.5 !important; height: 100% !important; display: flex !important; flex-direction: column !important; }
-            #cart-items { flex: 1 !important; overflow-y: auto !important; }
+            #cart-section { flex: 4.5 !important; min-height: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }
+            #cart-items { flex: 1 !important; min-height: 0 !important; overflow-y: auto !important; }
             
             #command-bar { padding: 8px !important; }
             
@@ -293,13 +292,13 @@
             .ws-tab { padding: 6px 16px !important; font-size: 13px !important; }
 
             /* SPLIT WORKSPACE: KIRI (MENU 60%) & KANAN (KERANJANG 40%) */
-            #main-workspace { flex-direction: row !important; height: 100% !important; overflow: hidden !important; }
+            #main-workspace { flex-direction: row !important; flex: 1 !important; min-height: 0 !important; overflow: hidden !important; }
             
-            #menu-section { flex: 6 !important; border-right: 2px solid #ddd !important; border-bottom: none !important; height: 100% !important; display: flex !important; flex-direction: column !important; }
-            #product-grid { flex: 1 !important; overflow-y: auto !important; align-content: start !important; }
+            #menu-section { flex: 6 !important; border-right: 2px solid #ddd !important; border-bottom: none !important; height: 100% !important; min-height: 0 !important; min-width: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }
+            #product-grid { flex: 1 !important; min-height: 0 !important; overflow-y: auto !important; align-content: start !important; }
 
-            #cart-section { flex: 4 !important; height: 100% !important; display: flex !important; flex-direction: column !important; }
-            #cart-items { flex: 1 !important; overflow-y: auto !important; }
+            #cart-section { flex: 4 !important; height: 100% !important; min-height: 0 !important; min-width: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }
+            #cart-items { flex: 1 !important; min-height: 0 !important; overflow-y: auto !important; }
 
             /* COMMAND BAR DALAM 1 BARIS */
             #command-bar { padding: 6px 12px !important; border-bottom: 1px solid #ecf0f1 !important; }
@@ -1058,7 +1057,7 @@
 
  
 
-    <div id="shift-detail-modal" class="modal-backdrop hidden" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; z-index: 9999; padding: 10px; box-sizing: border-box;">
+    <div id="shift-detail-modal" class="modal-overlay hidden" style="z-index: 9999;">
 
       <div class="modal-content modal-large" style="padding:0; overflow:hidden;">
 
