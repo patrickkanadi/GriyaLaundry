@@ -396,7 +396,7 @@
 
                 <button class="btn-top" id="btn-printer" style="background:#bdc3c7; border-color:#bdc3c7;" onclick="connectBluetoothPrinter()">🖨️ Printer: Offline</button>
 
-                <button class="btn-top" style="background:#2980b9; border-color:#2980b9;" onclick="openEditMember()">✏️ Edit Member</button>
+                <button class="btn-top" style="background:#2980b9; border-color:#2980b9;" onclick="openMemberModal('add')">👤 + / ✏️ Member</button>
 
                 <button class="btn-top" id="btn-sync" style="background:#34495e; border-color:#34495e;" onclick="manualPushSync()">🔄 Sinkron</button>
 
@@ -568,29 +568,67 @@
 
  
 
-    <div id="edit-member-modal" class="modal-overlay hidden">
-
-        <div class="modal-content" style="max-width:350px;">
-
-            <h2 style="margin-top:0;">✏️ Edit Data Member</h2>
-
-            <div class="form-box"><label>Nomor Lama (yang salah)</label><input type="text" inputmode="numeric" id="edit-old-phone" placeholder="Contoh: 0812345678" style="background:#fff; color:#333;"></div>
-
-            <div class="form-box"><label>Nomor Baru (yang benar)</label><input type="text" inputmode="numeric" id="edit-new-phone" placeholder="Contoh: 0812345678"></div>
-
-            <div class="form-box"><label>Nama Baru</label><input type="text" id="edit-new-name" placeholder="Nama Pelanggan"></div>
-
-            <div style="display:flex; gap:10px; margin-top: 20px;">
-
-                <button onclick="document.getElementById('edit-member-modal').classList.add('hidden')" style="flex:1; padding:15px; border-radius:8px; border:none; background:#bdc3c7; font-weight:bold;">Batal</button>
-
-                <button onclick="submitEditMember()" style="flex:1; padding:15px; border-radius:8px; border:none; background:#2980b9; color:white; font-weight:bold;">Update</button>
-
-            </div>
-
+    <div id="member-manager-modal" class="modal-overlay hidden">
+    <div class="modal-content" style="max-width:440px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid #eee; padding-bottom:10px; margin-bottom:15px;">
+            <h2 style="margin:0; font-size:18px; color:#2c3e50;">👤 Kelola Data Member</h2>
+            <button onclick="document.getElementById('member-manager-modal').classList.add('hidden')" style="background:transparent; border:none; font-size:22px; cursor:pointer; line-height:1;">×</button>
         </div>
 
+        <div style="display:flex; gap:8px; margin-bottom:15px;">
+            <button id="tab-mem-add" type="button" onclick="switchMemberModalTab('add')" style="flex:1; padding:10px; border:none; border-radius:6px; font-weight:bold; cursor:pointer; background:#27ae60; color:white;">➕ Tambah Member</button>
+            <button id="tab-mem-edit" type="button" onclick="switchMemberModalTab('edit')" style="flex:1; padding:10px; border:none; border-radius:6px; font-weight:bold; cursor:pointer; background:#ecf0f1; color:#2c3e50;">✏️ Edit Member</button>
+        </div>
+
+        <!-- TAB 1: TAMBAH MEMBER BARU -->
+        <div id="panel-mem-add">
+            <div class="form-box" style="text-align:left; margin-bottom:12px;">
+                <label style="font-weight:bold; font-size:13px; color:#555;">Nomor WhatsApp *</label>
+                <input type="tel" id="add-mem-phone" placeholder="Contoh: 08123456789" inputmode="numeric" style="width:100%; padding:12px; font-size:16px; border:2px solid #bdc3c7; border-radius:8px; box-sizing:border-box; margin-top:4px;">
+            </div>
+            <div class="form-box" style="text-align:left; margin-bottom:12px;">
+                <label style="font-weight:bold; font-size:13px; color:#555;">Nama Lengkap *</label>
+                <input type="text" id="add-mem-name" placeholder="Nama Pelanggan" style="width:100%; padding:12px; font-size:16px; border:2px solid #bdc3c7; border-radius:8px; box-sizing:border-box; margin-top:4px;">
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; margin-bottom:18px; background:#ebf5fb; padding:10px; border-radius:6px;">
+                <input type="checkbox" id="add-mem-select-active" checked style="width:18px; height:18px; cursor:pointer;">
+                <label for="add-mem-select-active" style="font-size:13px; color:#2c3e50; cursor:pointer; font-weight:bold;">Langsung pilih member ini untuk transaksi</label>
+            </div>
+            <div style="display:flex; gap:10px;">
+                <button type="button" onclick="document.getElementById('member-manager-modal').classList.add('hidden')" style="flex:1; padding:14px; border-radius:8px; border:none; background:#ecf0f1; font-weight:bold; cursor:pointer;">Batal</button>
+                <button type="button" onclick="submitAddMember()" style="flex:2; padding:14px; border-radius:8px; border:none; background:#27ae60; color:white; font-weight:bold; cursor:pointer;">💾 Simpan Member</button>
+            </div>
+        </div>
+
+        <!-- TAB 2: EDIT MEMBER LAMA -->
+        <div id="panel-mem-edit" class="hidden">
+            <div class="form-box" style="text-align:left; margin-bottom:12px; position:relative;">
+                <label style="font-weight:bold; font-size:13px; color:#2980b9;">Cari Member (Ketik No. WA / Nama)</label>
+                <input type="text" id="edit-mem-search" oninput="searchMemberForEdit(this.value)" placeholder="Cari member yang akan diedit..." style="width:100%; padding:10px; font-size:15px; border:2px solid #3498db; border-radius:8px; box-sizing:border-box; margin-top:4px;">
+                <div id="edit-mem-results" class="hidden" style="position:absolute; top:100%; left:0; width:100%; background:#fff; border:2px solid #3498db; border-top:none; border-radius:0 0 8px 8px; max-height:180px; overflow-y:auto; z-index:10001; box-shadow:0 4px 10px rgba(0,0,0,0.15);"></div>
+            </div>
+            <div id="edit-mem-stats" style="font-size:12px; color:#7f8c8d; background:#f8f9fa; padding:8px 10px; border-radius:6px; margin-bottom:12px; border:1px solid #e2e8f0;">
+                Pilih member dari pencarian di atas atau isi Nomor WA Lama.
+            </div>
+            <div class="form-box" style="text-align:left; margin-bottom:10px;">
+                <label style="font-weight:bold; font-size:13px; color:#555;">Nomor WA Lama (Terdaftar)</label>
+                <input type="tel" id="edit-old-phone" placeholder="08..." style="width:100%; padding:10px; font-size:15px; border:1px solid #bdc3c7; border-radius:8px; box-sizing:border-box; margin-top:4px; background:#f4f6f7;">
+            </div>
+            <div class="form-box" style="text-align:left; margin-bottom:10px;">
+                <label style="font-weight:bold; font-size:13px; color:#555;">Nomor WA Baru (Ubah jika ganti nomor)</label>
+                <input type="tel" id="edit-new-phone" placeholder="08..." inputmode="numeric" style="width:100%; padding:10px; font-size:15px; border:2px solid #bdc3c7; border-radius:8px; box-sizing:border-box; margin-top:4px;">
+            </div>
+            <div class="form-box" style="text-align:left; margin-bottom:18px;">
+                <label style="font-weight:bold; font-size:13px; color:#555;">Nama Baru</label>
+                <input type="text" id="edit-new-name" placeholder="Nama Pelanggan" style="width:100%; padding:10px; font-size:15px; border:2px solid #bdc3c7; border-radius:8px; box-sizing:border-box; margin-top:4px;">
+            </div>
+            <div style="display:flex; gap:10px;">
+                <button type="button" onclick="document.getElementById('member-manager-modal').classList.add('hidden')" style="flex:1; padding:14px; border-radius:8px; border:none; background:#ecf0f1; font-weight:bold; cursor:pointer;">Batal</button>
+                <button type="button" onclick="submitEditMember()" style="flex:2; padding:14px; border-radius:8px; border:none; background:#2980b9; color:white; font-weight:bold; cursor:pointer;">✅ Simpan Perubahan</button>
+            </div>
+        </div>
     </div>
+</div>
 
  
 
