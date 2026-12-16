@@ -1,7 +1,7 @@
 const API_URL = "https://script.google.com/macros/s/AKfycbxlnwV3YcT6yxvH-tsi-EmhKx0Uofkek18xgyamYollFdrALjePua4WcLfwrQfy0bYm/exec";
 const DB_NAME = "GriyaLaundry_POS";
 
-const APP_VERSION = 37; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
+const APP_VERSION = 38; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
 const DB_VERSION = 34;
 
 let db;
@@ -49,6 +49,38 @@ window.getActiveOutlet = function() {
 let btDevice = null; let btCharacteristic = null; let printShiftOnLogout = false;
 
 window.lastActivityWrite = Date.now();
+
+window.membersCache = [];
+window.cachedMembers = window.membersCache;
+window.lastUserInteraction = Date.now();
+window.hasPendingLocalData = true;
+
+window.markLocalDirty = function() {
+    window.hasPendingLocalData = true;
+};
+
+window.refreshMembersCache = function() {
+    if (!db) return Promise.resolve([]);
+    return new Promise(resolve => {
+        try {
+            db.transaction(["members"], "readonly").objectStore("members").getAll().onsuccess = (e) => {
+                window.membersCache = e.target.result || [];
+                window.cachedMembers = window.membersCache;
+                resolve(window.membersCache);
+            };
+        } catch (err) {
+            resolve(window.membersCache || []);
+        }
+    });
+};
+
+function debounce(fn, delayMs) {
+    let timer = null;
+    return function(...args) {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn.apply(this, args), delayMs);
+    };
+}
 
 
 // ==========================================
@@ -696,17 +728,21 @@ window.getDynamicSettings = function() {
 
 
 
+let lastLocalStorageTouch = 0;
 function logUserActivity() {
     let now = Date.now();
+    window.lastUserInteraction = now;
     if (currentPin) {
-        // Reset timer 10 menit setiap kali kasir menyentuh layar
-        localStorage.setItem("session_last_active", now); 
-        
+        if (now - lastLocalStorageTouch > 3000) {
+            lastLocalStorageTouch = now;
+            localStorage.setItem("session_last_active", now);
+        }
         if (now - window.lastActivityWrite > 5 * 60 * 1000) {
             window.lastActivityWrite = now;
             let tx = db.transaction(["active_shifts"], "readwrite");
             tx.objectStore("active_shifts").get(currentPin).onsuccess = (e) => {
-                let shift = e.target.result; if (shift) { shift.lastActiveTime = now; tx.objectStore("active_shifts").put(shift); }
+                let shift = e.target.result;
+                if (shift) { shift.lastActiveTime = now; tx.objectStore("active_shifts").put(shift); }
             };
         }
     }
@@ -716,87 +752,239 @@ function logUserActivity() {
 
 
 // ==========================================
-// 2. PRINTER ENGINE MURNI ESC/POS (ROBUST BLE)
+// 0. BLUETOOTH THERMAL PRINTER ENGINE (AUTO-DETECT + RETRY + AUTO-RECONNECT)
 // ==========================================
+const THERMAL_PRINTER_PROFILES = [
+    { service: '000018f0-0000-1000-8000-00805f9b34fb', char: '00002af1-0000-1000-8000-00805f9b34fb' },
+    { service: 0x18F0, char: 0x2AF1 },
+    { service: 'e7810a71-73ae-499d-8c15-faa9aef0c3f2', char: 'bef8d6c9-9c21-4c9e-b632-bd58c1009f9f' },
+    { service: '49535343-fe7d-4ae5-8fa9-9fafd205e455', char: '49535343-8841-43f4-a8d4-ecbe34729bb3' },
+    { service: '0000ff00-0000-1000-8000-00805f9b34fb', char: '0000ff02-0000-1000-8000-00805f9b34fb' },
+    { service: 0xFF00, char: 0xFF02 },
+    { service: 0xFEE7, char: 0xFEC7 },
+    { service: 0xAE30, char: 0xAE01 }
+];
 
-// Helper function to handle the actual GATT connection process
-async function connectToGatt(device) {
-    const btn = document.getElementById("btn-printer"); 
-    if(btn) { btn.innerText = "🖨️ Printer: Menghubungkan..."; btn.style.background = "#f39c12"; }
-    
-    const server = await device.gatt.connect(); 
-    const service = await server.getPrimaryService(0x18F0);
-    btCharacteristic = await service.getCharacteristic(0x2AF1);
-    
-    if(btn) { btn.innerText = "🖨️ Printer: Terhubung"; btn.style.background = "#2ecc71"; }
+const ALL_PRINTER_OPTIONAL_SERVICES = [
+    0x18F0, 0xFF00, 0xFEE7, 0xAE30,
+    '000018f0-0000-1000-8000-00805f9b34fb',
+    'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+    '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+    '0000ff00-0000-1000-8000-00805f9b34fb',
+    '0000fee7-0000-1000-8000-00805f9b34fb',
+    '0000ae30-0000-1000-8000-00805f9b34fb'
+];
+
+// Abaikan service sistem BLE agar tidak salah memilih Device Name (0x2A00)
+const IGNORED_BLE_PREFIXES = ['00001800-', '00001801-', '0000180a-', '0000180f-'];
+let btForceWriteWithResponse = false;
+
+function updatePrinterBtnUI(state, label) {
+    const btn = document.getElementById("btn-printer");
+    if (!btn) return;
+    if (state === "connected") {
+        btn.innerText = label || "🖨️ Printer: Siap";
+        btn.style.background = "#27ae60";
+    } else if (state === "connecting") {
+        btn.innerText = label || "⏳ Menghubungkan...";
+        btn.style.background = "#f39c12";
+    } else {
+        btn.innerText = label || "🖨️ Printer: Offline";
+        btn.style.background = "#bdc3c7";
+    }
 }
 
-// Background listener that fires when the OS drops the connection
-async function onDisconnected(event) {
-    let device = event.target;
-    const btn = document.getElementById("btn-printer"); 
-    if(btn) { btn.innerText = "🖨️ Printer: Terputus (Menghubungkan ulang...)"; btn.style.background = "#e74c3c"; }
-    
-    console.log("Bluetooth terputus. Mencoba reconnect otomatis...");
-    
-    // Wait 2 seconds, then try to reconnect automatically in the background
-    setTimeout(async () => {
-        try {
-            await connectToGatt(device);
-            console.log("Auto-reconnect berhasil!");
-        } catch (error) {
-            console.log("Auto-reconnect gagal. Akan dicoba lagi saat checkout.");
-            if(btn) { btn.innerText = "🖨️ Printer: Offline"; btn.style.background = "#bdc3c7"; }
-        }
-    }, 2000);
-}
-
-window.connectBluetoothPrinter = async function() {
+window.tryAutoReconnectPairedPrinter = async function(silent = true) {
+    if (!navigator.bluetooth || typeof navigator.bluetooth.getDevices !== "function") return false;
     try {
-        // We only need to request the device ONCE via user click
-        if (!btDevice) {
-            btDevice = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x18F0] }], optionalServices: [0x18F0] });
-            // Add the listener so we know if it drops
-            btDevice.addEventListener('gattserverdisconnected', onDisconnected);
-        }
-        
+        const devices = await navigator.bluetooth.getDevices();
+        if (!devices || devices.length === 0) return false;
+        const savedName = localStorage.getItem("griya_printer_name") || "";
+        const target = devices.find(d => savedName && d.name === savedName) || devices[0];
+        if (!target) return false;
+        btDevice = target;
+        btDevice.removeEventListener('gattserverdisconnected', onDisconnected);
+        btDevice.addEventListener('gattserverdisconnected', onDisconnected);
         await connectToGatt(btDevice);
-    } catch (err) { 
-        alert("Gagal terhubung ke printer Bluetooth. Pastikan printer menyala."); 
-        console.error(err);
+        return true;
+    } catch (e) {
+        if (!silent) console.warn("Auto-reconnect printer gagal:", e);
+        return false;
     }
 };
 
-async function sendToPrinter(payloadUint8) {
-    // 1. Check if we have ever paired a device
-    if (!btDevice) { 
-        alert("Printer belum pernah dipasangkan! Klik tombol Printer di menu atas."); 
-        return; 
+window.connectBluetoothPrinter = async function(forceNewPicker = false) {
+    if (!navigator.bluetooth) {
+        return alert("Browser ini tidak mendukung Web Bluetooth. Gunakan Google Chrome di Android/Desktop.");
     }
 
-    // 2. JUST-IN-TIME RECONNECTION: If it dropped, wake it back up BEFORE printing
-    if (!btDevice.gatt.connected) {
-        console.log("Koneksi terputus sesaat sebelum print. Membangunkan printer...");
+    try {
+        if (btDevice && btDevice.gatt && btDevice.gatt.connected && btCharacteristic && !forceNewPicker) {
+            if (confirm(`Printer "${btDevice.name || 'Thermal Printer'}" sudah terhubung.\nKlik OK untuk ganti printer lain, atau Batal untuk tetap pakai printer ini.`)) {
+                try { btDevice.gatt.disconnect(); } catch (e) {}
+                btDevice = null;
+                btCharacteristic = null;
+            } else {
+                updatePrinterBtnUI("connected");
+                return;
+            }
+        }
+
+        // Coba sambungkan ulang perangkat lama tanpa popup picker jika belum forceNewPicker
+        if (!btDevice && !forceNewPicker) {
+            const reconnected = await window.tryAutoReconnectPairedPrinter(true);
+            if (reconnected) return;
+        }
+
+        if (!btDevice || forceNewPicker) {
+            btDevice = await navigator.bluetooth.requestDevice({
+                acceptAllDevices: true,
+                optionalServices: ALL_PRINTER_OPTIONAL_SERVICES
+            });
+            if (btDevice && btDevice.name) {
+                localStorage.setItem("griya_printer_name", btDevice.name);
+            }
+            btDevice.removeEventListener('gattserverdisconnected', onDisconnected);
+            btDevice.addEventListener('gattserverdisconnected', onDisconnected);
+        }
+
+        await connectToGatt(btDevice);
+    } catch (err) {
+        if (err && err.name === "NotFoundError") return;
+        btCharacteristic = null;
+        updatePrinterBtnUI("offline");
+        alert("Gagal terhubung ke printer Bluetooth. Pastikan printer menyala, dekat dengan tablet, & tidak sedang tersambung ke perangkat lain.");
+        console.error("Bluetooth Connect Error:", err);
+    }
+};
+
+function connectWithTimeout(gatt, timeoutMs = 8500) {
+    return Promise.race([
+        gatt.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("GATT connect timeout")), timeoutMs))
+    ]);
+}
+
+async function connectToGatt(device) {
+    updatePrinterBtnUI("connecting");
+    btForceWriteWithResponse = false;
+    let server = null;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            if (attempt > 1 && device.gatt.connected) {
+                try { device.gatt.disconnect(); } catch (e) {}
+                await new Promise(r => setTimeout(r, 300));
+            }
+            server = await connectWithTimeout(device.gatt, 8500);
+            if (server && server.connected) {
+                // Jeda stabilisasi BLE wajib pada Android agar GATT tidak langsung putus
+                await new Promise(r => setTimeout(r, 350));
+                if (server.connected) break;
+            }
+        } catch (e) {
+            if (attempt === 3) throw e;
+            await new Promise(r => setTimeout(r, 500));
+        }
+    }
+
+    let foundChar = null;
+
+    // 1. Cek profil printer thermal standar terlebih dahulu
+    for (const profile of THERMAL_PRINTER_PROFILES) {
+        try {
+            const service = await server.getPrimaryService(profile.service);
+            const char = await service.getCharacteristic(profile.char);
+            if (char && (char.properties.writeWithoutResponse || char.properties.write)) {
+                foundChar = char;
+                break;
+            }
+        } catch (e) {}
+    }
+
+    // 2. Fallback: pindai service non-sistem & utamakan writeWithoutResponse
+    if (!foundChar) {
+        const services = await server.getPrimaryServices();
+        let backupWriteChar = null;
+        for (const svc of services) {
+            const svcUuid = String(svc.uuid || "").toLowerCase();
+            if (IGNORED_BLE_PREFIXES.some(p => svcUuid.startsWith(p))) continue;
+            try {
+                const chars = await svc.getCharacteristics();
+                for (const c of chars) {
+                    if (c.properties.writeWithoutResponse) {
+                        foundChar = c;
+                        break;
+                    }
+                    if (!backupWriteChar && c.properties.write) {
+                        backupWriteChar = c;
+                    }
+                }
+            } catch (e) {}
+            if (foundChar) break;
+        }
+        if (!foundChar) foundChar = backupWriteChar;
+    }
+
+    if (!foundChar) {
+        throw new Error("Printer terhubung, tetapi karakteristik cetak tidak ditemukan.");
+    }
+
+    btCharacteristic = foundChar;
+    updatePrinterBtnUI("connected");
+}
+
+function onDisconnected() {
+    btCharacteristic = null;
+    updatePrinterBtnUI("offline");
+}
+
+async function sendToPrinter(payloadUint8) {
+    if (!btDevice) {
+        await window.tryAutoReconnectPairedPrinter(true);
+    }
+    if (!btDevice) {
+        alert("Printer belum dipasangkan! Klik tombol Printer di pojok kanan atas.");
+        return;
+    }
+
+    if (!btDevice.gatt.connected || !btCharacteristic) {
         try {
             await connectToGatt(btDevice);
         } catch (e) {
-            alert("Printer gagal dibangunkan. Pastikan mesin kasir dekat dengan printer dan modul menyala.");
-            const btn = document.getElementById("btn-printer"); 
-            if(btn) { btn.innerText = "🖨️ Printer: Offline"; btn.style.background = "#bdc3c7"; }
+            btCharacteristic = null;
+            updatePrinterBtnUI("offline");
+            alert("Koneksi printer terputus & gagal menyambung ulang. Silakan klik tombol Printer di atas.");
             return;
         }
     }
 
-    // 3. Proceed with printing chunks
-    if (!btCharacteristic) return;
-    const chunkSize = 20; 
+    const chunkSize = 20;
     for (let i = 0; i < payloadUint8.length; i += chunkSize) {
         const chunk = payloadUint8.slice(i, i + chunkSize);
-        await btCharacteristic.writeValue(chunk); 
-        await new Promise(r => setTimeout(r, 10)); 
+        const canWriteNoResp = !btForceWriteWithResponse
+            && Boolean(btCharacteristic.properties && btCharacteristic.properties.writeWithoutResponse)
+            && typeof btCharacteristic.writeValueWithoutResponse === "function";
+
+        try {
+            if (canWriteNoResp) {
+                await btCharacteristic.writeValueWithoutResponse(chunk);
+            } else {
+                await btCharacteristic.writeValue(chunk);
+            }
+        } catch (err) {
+            // Jika printer menolak writeWithoutResponse, beralih permanen ke writeValue untuk sesi ini
+            if (canWriteNoResp && btCharacteristic.properties && btCharacteristic.properties.write) {
+                btForceWriteWithResponse = true;
+                await btCharacteristic.writeValue(chunk);
+            } else {
+                await new Promise(r => setTimeout(r, 50));
+                await btCharacteristic.writeValue(chunk);
+            }
+        }
+        await new Promise(r => setTimeout(r, 15));
     }
 }
-
 
 
 function formatEscPosLine(left, right, isBig) {
@@ -1728,6 +1916,17 @@ function proceedToUnlock(phone, name) {
 
 
 
+function normalizeLocalPhone(p) {
+    let str = String(p || "").trim();
+    if (!str || str === "-") return str;
+    if (str.toUpperCase().startsWith("STF")) return str.toUpperCase();
+    let digits = str.replace(/[^\d]/g, "");
+    if (!digits) return "";
+    if (digits.startsWith("62")) digits = "0" + digits.substring(2);
+    else if (digits.length > 8 && !digits.startsWith("0")) digits = "0" + digits;
+    return digits;
+}
+
 window.unlockMenu = function(isGuest) {
     let phone = "-"; let name = "Walk-in";
     let cp = document.getElementById("cust-phone");
@@ -1737,9 +1936,11 @@ window.unlockMenu = function(isGuest) {
         if(cp) cp.value = ""; if(cn) cn.value = "Walk-in"; activeCustomerProfile = null; 
         proceedToUnlock(phone, name);
     } else { 
-        phone = cp ? cp.value.trim() : ""; name = (cn ? cn.value.trim() : "") || "Pelanggan"; 
+        let rawPhone = cp ? cp.value.trim() : "";
+        phone = normalizeLocalPhone(rawPhone);
+        if (cp && phone) cp.value = phone;
+        name = (cn ? cn.value.trim() : "") || "Pelanggan"; 
         
-        // FIX: Cegah profil staff tertimpa menjadi member reguler baru
         if (activeCustomerProfile && (activeCustomerProfile.isStaffProfile || phone.toUpperCase().startsWith("STF"))) {
             proceedToUnlock(phone, name);
             return;
@@ -1749,7 +1950,9 @@ window.unlockMenu = function(isGuest) {
             if (confirm("Daftarkan pelanggan tanpa nomor WhatsApp?")) {
                 phone = "999" + Date.now().toString().slice(-7);
                 if(cp) cp.value = phone;
-                if (cn && !cn.value.trim()) cn.value = "Pelanggan Tanpa WA";
+                if (cn && !cn.value.trim()) { name = "Pelanggan Tanpa WA"; cn.value = name; }
+                activeCustomerProfile = { phone: phone, name: name, points: 0, freeCoins: 0, spent: 0, storedRewards: {}, isNoWA: true };
+                window.saveMemberToDB(activeCustomerProfile);
                 proceedToUnlock(phone, name);
             } else { return; }
         } else {
@@ -1757,6 +1960,7 @@ window.unlockMenu = function(isGuest) {
                 activeCustomerProfile = e.target.result;
                 if(!activeCustomerProfile) {
                     activeCustomerProfile = { phone: phone, name: name, points: 0, freeCoins: 0, spent: 0, storedRewards: {} };
+                    window.saveMemberToDB(activeCustomerProfile);
                     alert(`✅ Member baru berhasil ditambahkan!\nNama: ${name}\nWA: ${phone}`);
                 }
                 proceedToUnlock(phone, name);
@@ -1768,111 +1972,114 @@ window.unlockMenu = function(isGuest) {
 
 
 window.selectMember = function(phone) {
-
-    db.transaction(["members"], "readonly").objectStore("members").get(phone).onsuccess = (e) => {
-
-        activeCustomerProfile = e.target.result;
-
-        if(activeCustomerProfile) {
-
-            let cp = document.getElementById("cust-phone"); if(cp) cp.value = activeCustomerProfile.phone;
-
-            let cn = document.getElementById("cust-name"); if(cn) cn.value = activeCustomerProfile.name;
-
-            let rb = document.getElementById("autocomplete-results"); if(rb) { rb.classList.add("hidden"); rb.style.display = "none"; }
-
-            window.updatePromoIndicator();
-
-        }
-
+    const cleanPhone = normalizeLocalPhone(phone);
+    const cached = (window.membersCache || []).find(m => m.phone === cleanPhone || m.phone === phone);
+    const applySelected = (member) => {
+        if (!member) return;
+        activeCustomerProfile = member;
+        let cp = document.getElementById("cust-phone"); if(cp) cp.value = activeCustomerProfile.phone;
+        let cn = document.getElementById("cust-name"); if(cn) cn.value = activeCustomerProfile.name;
+        let rb = document.getElementById("autocomplete-results"); if(rb) { rb.classList.add("hidden"); rb.style.display = "none"; }
+        window.updatePromoIndicator();
     };
 
+    if (cached) {
+        applySelected(cached);
+    } else {
+        db.transaction(["members"], "readonly").objectStore("members").get(cleanPhone).onsuccess = (e) => {
+            applySelected(e.target.result);
+        };
+    }
 };
 
 
 
-window.handleAutocomplete = function(e) {
-    if(!db) return;
-    const val = e.target ? e.target.value.toLowerCase().trim() : ""; 
+const renderAutocompleteMatches = function(val) {
     const resBox = document.getElementById("autocomplete-results");
     if (!resBox) return;
-    
+
+    const matches = window.membersCache || [];
+    const staffs = window.globalStaffCache || [];
+
+    const staffMembers = staffs.map(s => {
+        let stfPhone = "STF-" + String(s.name || "").toUpperCase().replace(/\s+/g, '').substring(0, 5);
+        let existingMem = matches.find(m => m.phone === stfPhone);
+        return existingMem
+            ? { ...existingMem, isStaffProfile: true }
+            : { phone: stfPhone, name: s.name, spent: 0, points: 0, freeCoins: 0, storedRewards: {}, isStaffProfile: true };
+    });
+
+    const staffPhones = new Set(staffMembers.map(s => s.phone));
+    const filteredMatches = matches.filter(m => !staffPhones.has(m.phone));
+    let allMatches = [...filteredMatches, ...staffMembers];
+
+    if (val.length > 0) {
+        allMatches = allMatches.filter(m =>
+            String(m.phone).toLowerCase().includes(val) ||
+            String(m.name).toLowerCase().includes(val)
+        );
+    }
+
+    allMatches.sort((a, b) => (b.spent || 0) - (a.spent || 0));
+    allMatches = allMatches.slice(0, 15);
+
+    if (allMatches.length > 0) {
+        resBox.innerHTML = allMatches.map(m => {
+            let badge = m.isStaffProfile ? `<span style="background:#3498db; color:white; font-size:10px; padding:2px 4px; border-radius:3px; margin-left:5px;">Staff</span>` : "";
+            let safePhone = String(m.phone || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+            let safeName = String(m.name || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+            return `
+            <div class="autocomplete-item" onclick="window.selectStaffOrMember('${safePhone}', '${safeName}', ${m.isStaffProfile ? 'true' : 'false'})" style="padding: 12px 15px; border-bottom: 1px solid #eef2f3; cursor: pointer; text-align: left; background: #fff; font-size: 15px; z-index: 10000; position:relative;">
+                <div style="font-weight: bold; color: #2980b9;">${m.phone} ${badge}</div>
+                <div style="font-size: 13px; color: #555; margin-top:2px;">${m.name}</div>
+            </div>
+            `;
+        }).join("");
+        resBox.classList.remove("hidden");
+        resBox.style.display = "block";
+    } else {
+        resBox.classList.add("hidden");
+        resBox.style.display = "none";
+    }
+};
+
+const debouncedAutocompleteRender = debounce(renderAutocompleteMatches, 110);
+
+window.handleAutocomplete = async function(e) {
+    if(!db) return;
+    const val = e && e.target ? e.target.value.toLowerCase().trim() : "";
+
     if (activeCustomerProfile) {
-        if (val !== activeCustomerProfile.phone.toLowerCase() && val !== activeCustomerProfile.name.toLowerCase()) {
-            activeCustomerProfile = null; 
+        if (val !== String(activeCustomerProfile.phone || "").toLowerCase() && val !== String(activeCustomerProfile.name || "").toLowerCase()) {
+            activeCustomerProfile = null;
             let pi = document.getElementById("promo-indicator"); if(pi) pi.classList.add("hidden");
         }
     } else {
         let pi = document.getElementById("promo-indicator"); if(pi) pi.classList.add("hidden");
     }
-    
-    db.transaction(["members"], "readonly").objectStore("members").getAll().onsuccess = (ev) => {
-        let matches = ev.target.result; 
-        
-        // --- TAMBAHAN: GABUNGKAN DATA STAFF KE DALAM PENCARIAN ---
-        db.transaction(["staff"], "readonly").objectStore("staff").getAll().onsuccess = (ev2) => {
-            let staffs = ev2.target.result;
-            // Ubah format staff menjadi format profil pelanggan
-            let staffMembers = staffs.map(s => {
-                let stfPhone = "STF-" + s.name.toUpperCase().replace(/\s+/g, '').substring(0, 5);
-                let existingMem = matches.find(m => m.phone === stfPhone);
-                
-                // Jika staf sudah pernah belanja dan punya poin, tarik poin aslinya!
-                if (existingMem) {
-                    return { ...existingMem, isStaffProfile: true };
-                } else {
-                    return {
-                        phone: stfPhone,
-                        name: s.name, spent: 0, points: 0, freeCoins: 0, storedRewards: {}, isStaffProfile: true
-                    };
-                }
-            });
 
-            // FIX: Hapus member dari daftar jika ia sudah masuk sebagai Staff agar tidak ganda
-            let staffPhones = new Set(staffMembers.map(s => s.phone));
-            let filteredMatches = matches.filter(m => !staffPhones.has(m.phone));
+    if (!window.membersCache || window.membersCache.length === 0) {
+        await window.refreshMembersCache();
+    }
+    if (!window.globalStaffCache || window.globalStaffCache.length === 0) {
+        window.globalStaffCache = await new Promise(res => db.transaction(["staff"], "readonly").objectStore("staff").getAll().onsuccess = ev => res(ev.target.result || []));
+    }
 
-            let allMatches = [...filteredMatches, ...staffMembers];
-
-            if (val.length > 0) {
-                allMatches = allMatches.filter(m => String(m.phone).toLowerCase().includes(val) || String(m.name).toLowerCase().includes(val));
-            }
-            
-            allMatches.sort((a, b) => (b.spent || 0) - (a.spent || 0));
-            if (val.length === 0) { allMatches = allMatches.slice(0, 15); }
-
-            if (allMatches.length > 0) {
-                resBox.innerHTML = allMatches.map(m => {
-                    let badge = m.isStaffProfile ? `<span style="background:#3498db; color:white; font-size:10px; padding:2px 4px; border-radius:3px; margin-left:5px;">Staff</span>` : "";
-                    let safePhone = String(m.phone || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-                    let safeName = String(m.name || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-                    return `
-                    <div class="autocomplete-item" onclick="window.selectStaffOrMember('${safePhone}', '${safeName}', ${m.isStaffProfile ? 'true' : 'false'})" style="padding: 12px 15px; border-bottom: 1px solid #eef2f3; cursor: pointer; text-align: left; background: #fff; font-size: 15px; z-index: 10000; position:relative;">
-                        <div style="font-weight: bold; color: #2980b9;">${m.phone} ${badge}</div>
-                        <div style="font-size: 13px; color: #555; margin-top:2px;">${m.name}</div>
-                    </div>
-                    `;
-                }).join("");
-                resBox.classList.remove("hidden");
-                resBox.style.display = "block";
-            } else { 
-                resBox.classList.add("hidden"); resBox.style.display = "none"; 
-            }
-        };
-    };
+    if (val.length === 0) {
+        renderAutocompleteMatches("");
+    } else {
+        debouncedAutocompleteRender(val);
+    }
 };
 
 // --- FUNGSI HELPER BARU UNTUK MEMILIH STAFF SEBAGAI CUSTOMER ---
 window.selectStaffOrMember = function(phone, name, isStaff) {
     if (isStaff) {
-        // Jangan paksa poin jadi 0! Cari dulu di database lokal apakah staff ini punya poin loyalty
         db.transaction(["members"], "readonly").objectStore("members").get(phone).onsuccess = (e) => {
             let existingMem = e.target.result;
             if (existingMem) {
-                // Jika sudah ada data loyalty, gunakan itu dan tambahkan tag isStaffProfile
                 activeCustomerProfile = { ...existingMem, isStaffProfile: true };
             } else {
-                // Jika member baru, mulai dari 0
                 activeCustomerProfile = { phone: phone, name: name, points: 0, freeCoins: 0, spent: 0, storedRewards: {}, isStaffProfile: true };
             }
             
@@ -1886,65 +2093,263 @@ window.selectStaffOrMember = function(phone, name, isStaff) {
     }
 };
 
+window.switchMemberModalTab = function(mode) {
+    const isAdd = mode === "add";
+    const panelAdd = document.getElementById("panel-mem-add");
+    const panelEdit = document.getElementById("panel-mem-edit");
+    if (panelAdd) panelAdd.classList.toggle("hidden", !isAdd);
+    if (panelEdit) panelEdit.classList.toggle("hidden", isAdd);
 
-window.openEditMember = function() {
-
-    let prefill = (activeCustomerProfile && activeCustomerProfile.phone !== "-" && !activeCustomerProfile.isNoWA) ? activeCustomerProfile.phone : "";
-
-    let preName = (activeCustomerProfile && activeCustomerProfile.name !== "Walk-in") ? activeCustomerProfile.name : "";
-
-    let eop = document.getElementById("edit-old-phone"); if(eop) eop.value = prefill; 
-
-    let enp = document.getElementById("edit-new-phone"); if(enp) enp.value = "";
-
-    let enn = document.getElementById("edit-new-name"); if(enn) enn.value = preName;
-
-    let mod = document.getElementById("edit-member-modal"); if(mod) mod.classList.remove("hidden");
-
+    const btnAdd = document.getElementById("tab-mem-add");
+    const btnEdit = document.getElementById("tab-mem-edit");
+    if (btnAdd) {
+        btnAdd.style.background = isAdd ? "#27ae60" : "#ecf0f1";
+        btnAdd.style.color = isAdd ? "#fff" : "#2c3e50";
+    }
+    if (btnEdit) {
+        btnEdit.style.background = !isAdd ? "#2980b9" : "#ecf0f1";
+        btnEdit.style.color = !isAdd ? "#fff" : "#2c3e50";
+    }
 };
 
+window.openMemberModal = async function(defaultTab = "add") {
+    const modal = document.getElementById("member-manager-modal");
+    if (!modal) return;
 
+    if (!window.membersCache || window.membersCache.length === 0) {
+        await window.refreshMembersCache();
+    }
 
-window.submitEditMember = function() {
+    const addPhone = document.getElementById("add-mem-phone");
+    const addName = document.getElementById("add-mem-name");
+    if (addPhone) addPhone.value = "";
+    if (addName) addName.value = "";
 
-    let eop = document.getElementById("edit-old-phone"); let oldPhone = eop ? eop.value.trim() : ""; 
+    const isEditableActive = activeCustomerProfile
+        && activeCustomerProfile.phone
+        && activeCustomerProfile.phone !== "-"
+        && !activeCustomerProfile.isStaffProfile
+        && !String(activeCustomerProfile.phone).toUpperCase().startsWith("STF");
 
-    let enp = document.getElementById("edit-new-phone"); let newPhone = enp ? enp.value.trim() : "";
+    const searchEl = document.getElementById("edit-mem-search");
+    const resEl = document.getElementById("edit-mem-results");
+    const oldEl = document.getElementById("edit-old-phone");
+    const newPhoneEl = document.getElementById("edit-new-phone");
+    const newNameEl = document.getElementById("edit-new-name");
+    const statsEl = document.getElementById("edit-mem-stats");
 
-    let enn = document.getElementById("edit-new-name"); let newName = enn ? enn.value.trim() : "";
+    if (searchEl) searchEl.value = "";
+    if (resEl) { resEl.innerHTML = ""; resEl.classList.add("hidden"); }
+    if (oldEl) oldEl.value = isEditableActive ? activeCustomerProfile.phone : "";
+    if (newPhoneEl) newPhoneEl.value = isEditableActive ? activeCustomerProfile.phone : "";
+    if (newNameEl) newNameEl.value = isEditableActive ? (activeCustomerProfile.name || "") : "";
+    if (statsEl) {
+        statsEl.innerHTML = isEditableActive
+            ? `<strong>${activeCustomerProfile.name}</strong> (${activeCustomerProfile.phone}) — Poin: <b>${activeCustomerProfile.points || 0}</b> | Free Koin: <b>${activeCustomerProfile.freeCoins || 0}</b>`
+            : "Cari & pilih member di atas untuk mengedit nama atau nomor WA.";
+    }
 
-    
+    window.switchMemberModalTab(isEditableActive && defaultTab !== "add" ? "edit" : defaultTab);
+    modal.classList.remove("hidden");
+};
 
-    if(!oldPhone || !newPhone) return alert("Nomor tidak boleh kosong.");
+window.openEditMember = function() {
+    window.openMemberModal("edit");
+};
 
+window.submitAddMember = function() {
+    const rawPhone = document.getElementById("add-mem-phone")?.value.trim() || "";
+    const name = document.getElementById("add-mem-name")?.value.trim() || "";
+    const selectCheckbox = document.getElementById("add-mem-select-active");
+    const selectAfter = selectCheckbox ? selectCheckbox.checked : true;
 
+    const phone = normalizeLocalPhone(rawPhone);
+    if (!phone || phone.length < 8 || phone.startsWith("STF")) {
+        return alert("Masukkan nomor WhatsApp yang valid (minimal 8 digit).");
+    }
+    if (!name) return alert("Nama member tidak boleh kosong.");
 
-    db.transaction(["members"], "readonly").objectStore("members").get(oldPhone).onsuccess = (e) => {
+    db.transaction(["members"], "readonly").objectStore("members").get(phone).onsuccess = (e) => {
+        const existing = e.target.result;
+        if (existing) {
+            if (confirm(`Nomor ${phone} sudah terdaftar atas nama "${existing.name}".\n\nBuka tab Edit Member untuk mengubah datanya?`)) {
+                window.switchMemberModalTab("edit");
+                window.selectMemberForEdit(existing.phone);
+            }
+            return;
+        }
 
-        let member = e.target.result; if (!member) return alert("Nomor lama tidak ditemukan.");
+        const newMember = {
+            phone: phone,
+            name: name,
+            points: 0,
+            freeCoins: 0,
+            spent: 0,
+            storedRewards: {},
+            localUpdateTime: Date.now()
+        };
 
-        db.transaction(["phone_updates"], "readwrite").objectStore("phone_updates").add({ id: "UPD-" + Date.now(), oldPhone: oldPhone, newPhone: newPhone, newName: newName, syncStatus: "Pending" });
+        window.saveMemberToDB(newMember);
 
-        
+        document.getElementById("member-manager-modal").classList.add("hidden");
+        alert(`✅ Member baru berhasil didaftarkan!\nNama: ${name}\nNo. WA: ${phone}`);
 
-        member.phone = newPhone;
-
-        if (newName) member.name = newName;
-
-        
-
-        let tx = db.transaction(["members"], "readwrite");
-
-        tx.objectStore("members").delete(oldPhone); tx.objectStore("members").put(member);
-
-        alert("Data Member berhasil diubah!"); window.lockMenu(); 
-
-        let mod = document.getElementById("edit-member-modal"); if(mod) mod.classList.add("hidden");
+        if (selectAfter) {
+            activeCustomerProfile = newMember;
+            const cp = document.getElementById("cust-phone");
+            const cn = document.getElementById("cust-name");
+            if (cp) cp.value = phone;
+            if (cn) cn.value = name;
+            if (typeof proceedToUnlock === "function") proceedToUnlock(phone, name);
+            if (typeof window.updatePromoIndicator === "function") window.updatePromoIndicator();
+        }
 
         window.runBackgroundSync();
-
     };
+};
 
+window.searchMemberForEdit = async function(query) {
+    const box = document.getElementById("edit-mem-results");
+    if (!box) return;
+    const q = String(query || "").trim().toLowerCase();
+    if (q.length < 1) {
+        box.classList.add("hidden");
+        return;
+    }
+
+    if (!window.membersCache || window.membersCache.length === 0) {
+        await window.refreshMembersCache();
+    }
+
+    const matches = (window.membersCache || []).filter(m =>
+        !String(m.phone || "").toUpperCase().startsWith("STF") &&
+        (String(m.phone || "").toLowerCase().includes(q) || String(m.name || "").toLowerCase().includes(q))
+    ).slice(0, 15);
+
+    if (matches.length === 0) {
+        box.innerHTML = `<div style="padding:10px; color:#7f8c8d; font-size:13px;">Member tidak ditemukan.</div>`;
+    } else {
+        box.innerHTML = matches.map(m => {
+            const safePhone = String(m.phone || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+            return `
+            <div onclick="window.selectMemberForEdit('${safePhone}')" style="padding:12px; border-bottom:1px solid #eee; cursor:pointer; font-size:14px; background:#fff;">
+                <strong style="color:#2980b9;">${m.phone}</strong> — ${m.name}
+                <div style="font-size:11px; color:#7f8c8d;">Poin: ${m.points || 0} | Free Koin: ${m.freeCoins || 0}</div>
+            </div>`;
+        }).join("");
+    }
+    box.classList.remove("hidden");
+};
+
+window.selectMemberForEdit = function(phone) {
+    const cleanPhone = normalizeLocalPhone(phone);
+    db.transaction(["members"], "readonly").objectStore("members").get(cleanPhone).onsuccess = (e) => {
+        const m = e.target.result;
+        if (!m) return;
+        document.getElementById("edit-old-phone").value = m.phone;
+        document.getElementById("edit-new-phone").value = m.phone;
+        document.getElementById("edit-new-name").value = m.name || "";
+        document.getElementById("edit-mem-stats").innerHTML = `<strong>${m.name}</strong> (${m.phone}) — Poin: <b>${m.points || 0}</b> | Free Koin: <b>${m.freeCoins || 0}</b>`;
+        const box = document.getElementById("edit-mem-results");
+        if (box) box.classList.add("hidden");
+    };
+};
+
+window.submitEditMember = function() {
+    const oldPhone = normalizeLocalPhone(document.getElementById("edit-old-phone")?.value);
+    const newPhone = normalizeLocalPhone(document.getElementById("edit-new-phone")?.value);
+    const newName = document.getElementById("edit-new-name")?.value.trim() || "";
+
+    if (!oldPhone) return alert("Pilih member terlebih dahulu dari kolom pencarian.");
+    if (!newPhone || newPhone.length < 8 || newPhone.startsWith("STF")) {
+        return alert("Nomor WA baru tidak valid (minimal 8 digit).");
+    }
+    if (!newName) return alert("Nama baru tidak boleh kosong.");
+
+    const txRead = db.transaction(["members"], "readonly");
+    const memStoreRead = txRead.objectStore("members");
+
+    memStoreRead.get(oldPhone).onsuccess = (e) => {
+        const member = e.target.result;
+        if (!member) return alert("Data member lama tidak ditemukan di database.");
+
+        const finalizeMemberEdit = () => {
+            member.name = newName;
+            member.isNoWA = false;
+            member.localUpdateTime = Date.now();
+            window.markLocalDirty();
+
+            if (oldPhone === newPhone) {
+                window.saveMemberToDB(member);
+            } else {
+                member.phone = newPhone;
+                const tx = db.transaction(["members", "unsynced_members", "phone_updates"], "readwrite");
+                tx.objectStore("members").delete(oldPhone);
+                tx.objectStore("members").put(member);
+                tx.objectStore("unsynced_members").delete(oldPhone);
+                tx.objectStore("unsynced_members").put(member);
+                tx.objectStore("phone_updates").add({
+                    id: "UPD-" + Date.now(),
+                    oldPhone: oldPhone,
+                    newPhone: newPhone,
+                    newName: newName,
+                    syncStatus: "Pending"
+                });
+
+                window.membersCache = (window.membersCache || []).filter(m => m.phone !== oldPhone && m.phone !== newPhone);
+                window.membersCache.push(member);
+                window.cachedMembers = window.membersCache;
+            }
+
+            // Sinkronkan tampilan banner POS, Antrean aktif, dan tiket aktif jika sedang memakai member ini
+            if (activeCustomerProfile && activeCustomerProfile.phone === oldPhone) {
+                activeCustomerProfile = { ...member };
+                const cp = document.getElementById("cust-phone");
+                const cn = document.getElementById("cust-name");
+                const acn = document.getElementById("active-cust-name");
+                const acp = document.getElementById("active-cust-phone");
+                if (cp) cp.value = member.phone;
+                if (cn) cn.value = member.name;
+                if (acn) acn.innerText = member.name;
+                if (acp) acp.innerText = (member.phone !== "-" && !member.phone.startsWith("999")) ? `(${member.phone})` : "";
+
+                if (antreans && antreans[currentAntreanIndex]) {
+                    antreans[currentAntreanIndex].profile = { ...member };
+                    antreans[currentAntreanIndex].phoneInput = member.phone;
+                    antreans[currentAntreanIndex].nameInput = member.name;
+                }
+                const s2Cust = document.getElementById("mob-s2-cust");
+                const s3Cust = document.getElementById("mob-s3-cust");
+                if (s2Cust) s2Cust.innerText = "👤 " + member.name;
+                if (s3Cust) s3Cust.innerText = "👤 " + member.name;
+                if (typeof window.updatePromoIndicator === "function") window.updatePromoIndicator();
+            }
+
+            if (Array.isArray(activeLaundryTickets)) {
+                activeLaundryTickets.forEach(t => {
+                    if (t.customerPhone === oldPhone) {
+                        t.customerPhone = newPhone;
+                        t.customerName = newName;
+                    }
+                });
+            }
+
+            alert("✅ Data Member berhasil diperbarui!");
+            document.getElementById("member-manager-modal").classList.add("hidden");
+            window.runBackgroundSync();
+        };
+
+        if (oldPhone !== newPhone) {
+            memStoreRead.get(newPhone).onsuccess = (evConflict) => {
+                if (evConflict.target.result) {
+                    return alert(`⚠️ Nomor WA ${newPhone} sudah terdaftar atas nama "${evConflict.target.result.name}". Gunakan nomor lain agar data tidak tertimpa.`);
+                }
+                finalizeMemberEdit();
+            };
+        } else {
+            finalizeMemberEdit();
+        }
+    };
 };
 
 
@@ -2029,56 +2434,58 @@ function loadMenuUI() {
 
 
 function renderProductGrid() {
-
     const grid = document.getElementById("product-grid"); if(!grid) return;
-
-    grid.innerHTML = "";
-
-    
-
-    // Tampil natural sesuai urutan di Google Sheets (Sort dihilangkan sepenuhnya)
-
-    let itemsToRender = globalMenuData.filter(i => i.category === currentCategory);
-
-    
+    const frag = document.createDocumentFragment();
+    const itemsToRender = globalMenuData.filter(i => i.category === currentCategory);
 
     itemsToRender.forEach(item => {
-
-        const card = document.createElement("div"); card.className = "product-card";
+        const card = document.createElement("div");
+        card.className = "product-card";
+        card.dataset.itemId = String(item.itemId);
 
         let stockHtml = "";
-
         if (item.trackStock) {
-
             let stockColor = item.currentStock <= 5 ? "color: #e74c3c;" : "color: #27ae60;";
-
             stockHtml = `<div style="font-size: 11px; font-weight: bold; margin-top: 5px; ${stockColor}">Sisa Stok: ${item.currentStock}</div>`;
-
         }
 
         const inCart = currentCart.find(c => c.itemId === item.itemId);
         const qtyBadgeHtml = (inCart && inCart.qty > 0)
             ? `<div class="mob-card-qty-badge">✓ ${inCart.qty % 1 !== 0 ? inCart.qty.toFixed(2) : inCart.qty} di Keranjang</div>`
-            : "";
+            : `<div class="mob-card-qty-badge" style="display:none;"></div>`;
         card.innerHTML = `<div><h4>${item.name}</h4>${stockHtml}${qtyBadgeHtml}</div><div class="price-badge">Rp ${item.price.toLocaleString('id-ID')}</div>`;
 
-        card.onclick = () => { 
-
-            if(!isMenuLocked) { 
-
-                if(item.inputMode === "DECIMAL") window.openNumpad(item); 
-
-                else window.addToCart(item, 1); 
-
-            } 
-
+        card.onclick = () => {
+            if(!isMenuLocked) {
+                if(item.inputMode === "DECIMAL") window.openNumpad(item);
+                else window.addToCart(item, 1);
+            }
         };
-
-        grid.appendChild(card);
-
+        frag.appendChild(card);
     });
 
+    grid.innerHTML = "";
+    grid.appendChild(frag);
 }
+
+window.updateProductCardBadges = function() {
+    const grid = document.getElementById("product-grid");
+    if (!grid) return;
+    const qtyMap = new Map();
+    currentCart.forEach(c => { if (c.qty > 0) qtyMap.set(String(c.itemId), c.qty); });
+    grid.querySelectorAll(".product-card").forEach(card => {
+        const badge = card.querySelector(".mob-card-qty-badge");
+        if (!badge) return;
+        const q = qtyMap.get(card.dataset.itemId) || 0;
+        if (q > 0) {
+            badge.style.display = "";
+            badge.textContent = `✓ ${q % 1 !== 0 ? q.toFixed(2) : q} di Keranjang`;
+        } else {
+            badge.style.display = "none";
+            badge.textContent = "";
+        }
+    });
+};
 
 
 
@@ -2191,44 +2598,33 @@ window.updateCartItemQty = function(itemId, delta) {
 
 
 window.renderCart = function() {
-
     const container = document.getElementById("cart-items"); if(!container) return;
-
-    container.innerHTML = ""; let total = 0;
+    let total = 0;
+    let totalQtyCount = 0;
+    const rows = [];
 
     currentCart.forEach(item => {
-
-        const lineTotal = item.qty * item.price; total += lineTotal; 
-
+        const lineTotal = item.qty * item.price;
+        total += lineTotal;
+        totalQtyCount += Number(item.qty || 0);
         const qtyDisplay = item.qty % 1 !== 0 ? item.qty.toFixed(2) : item.qty;
-
-        container.innerHTML += `
-
+        rows.push(`
         <div class="cart-item" style="display:flex; justify-content:space-between; align-items:center; padding:15px 0; border-bottom:1px solid #edf2f7; gap: 10px;">
-
             <div style="flex: 1;"><strong style="font-size: 16px; color: #2c3e50;">${item.name}</strong><br><small style="font-size: 13px; color: #7f8c8d;">Rp ${item.price.toLocaleString('id-ID')} x ${qtyDisplay}</small></div>
-
             <div style="display:flex; align-items:center; gap:12px; background: #f8f9fa; padding: 4px; border-radius: 8px; border: 1px solid #e2e8f0;">
-
                 <button onclick="window.updateCartItemQty('${item.itemId}', -1)" style="background:#e74c3c; color:white; border:none; width:45px; height:45px; border-radius:6px; font-weight:bold; font-size:22px; cursor:pointer; display:flex; align-items:center; justify-content:center;">-</button>
-
                 <span style="font-size: 18px; font-weight: bold; min-width: 30px; text-align: center;">${qtyDisplay}</span>
-
                 <button onclick="window.updateCartItemQty('${item.itemId}', 1)" style="background:#2ecc71; color:white; border:none; width:45px; height:45px; border-radius:6px; font-weight:bold; font-size:22px; cursor:pointer; display:flex; align-items:center; justify-content:center;">+</button>
-
             </div>
-
-        </div>`;
-
+        </div>`);
     });
 
+    container.innerHTML = rows.join("");
+
     let totalContainer = document.getElementById("cart-grand-total") || document.getElementById("cart-total");
-
     if (totalContainer) totalContainer.innerText = `Rp ${total.toLocaleString('id-ID')}`;
-
     window.cartSubtotal = total; window.cartGrandTotal = total;
 
-    const totalQtyCount = currentCart.reduce((sum, i) => sum + Number(i.qty || 0), 0);
     const fmtQty = totalQtyCount % 1 !== 0 ? totalQtyCount.toFixed(2) : totalQtyCount;
     const f2Count = document.getElementById("mob-f2-count");
     const f2Total = document.getElementById("mob-f2-total");
@@ -2236,8 +2632,7 @@ window.renderCart = function() {
     if (f2Count) f2Count.innerText = `${fmtQty} Item dipilih`;
     if (f2Total) f2Total.innerText = `Rp ${total.toLocaleString('id-ID')}`;
     if (f3Total) f3Total.innerText = `Rp ${total.toLocaleString('id-ID')}`;
-    if (typeof renderProductGrid === "function" && currentCategory) renderProductGrid();
-
+    if (typeof window.updateProductCardBadges === "function") window.updateProductCardBadges();
 };
 
 
@@ -2900,7 +3295,7 @@ window.finalizeOrder = async function(shouldPrint) {
         }
         
         if (shouldPrint) {
-            if (typeof window.buildEscPosReceipt === "function" && typeof btCharacteristic !== "undefined" && btCharacteristic) {
+            if (typeof window.buildEscPosReceipt === "function" && (btDevice || btCharacteristic)) {
                 try {
                     await window.buildEscPosReceipt(orderPayload.orderId, orderPayload, (cash + qris + transfer + totalPiutang), 0, payMethod, newPoints, newFree);
                     alert("✅ Order berhasil direkam & dicetak!");
@@ -2926,11 +3321,20 @@ window.finalizeOrder = async function(shouldPrint) {
 window.saveMemberToDB = function(profile) {
     if(!profile.phone || profile.phone === "-" || String(profile.phone).toUpperCase().startsWith("STF")) return;
     
-    // INJECT TIMESTAMP: Catat kapan tablet mengubah data ini
-    profile.localUpdateTime = Date.now(); 
+    profile.localUpdateTime = Date.now();
+    window.markLocalDirty();
+
+    const idx = (window.membersCache || []).findIndex(m => m.phone === profile.phone);
+    if (idx !== -1) window.membersCache[idx] = { ...profile };
+    else {
+        if (!window.membersCache) window.membersCache = [];
+        window.membersCache.push({ ...profile });
+    }
+    window.cachedMembers = window.membersCache;
     
-    db.transaction(["members"], "readwrite").objectStore("members").put(profile);
-    db.transaction(["unsynced_members"], "readwrite").objectStore("unsynced_members").put(profile);
+    const tx = db.transaction(["members", "unsynced_members"], "readwrite");
+    tx.objectStore("members").put(profile);
+    tx.objectStore("unsynced_members").put(profile);
 };
 
 
@@ -3531,7 +3935,8 @@ window.viewOrderDetails = function(orderId) {
 
 window.reprintOrder = async function(orderId) { 
 
-    if (!btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
+    if (!btDevice && !btCharacteristic) await window.tryAutoReconnectPairedPrinter(true);
+    if (!btDevice && !btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
 
     db.transaction(["orders"], "readonly").objectStore("orders").get(orderId).onsuccess = async (e) => {
 
@@ -3561,7 +3966,8 @@ window.reprintOrder = async function(orderId) {
 
 window.printShiftReportFromHistory = async function(shiftId) { 
 
-    if (!btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
+    if (!btDevice && !btCharacteristic) await window.tryAutoReconnectPairedPrinter(true);
+    if (!btDevice && !btCharacteristic) return alert("Printer belum terhubung! Silakan hubungkan dari menu atas.");
 
     const onlineShift = (window.globalRecentShifts || []).find(s => s.shiftId === shiftId);
 
@@ -4126,6 +4532,10 @@ window.syncMasterData = async function(isSilent = false) {
                         }
                     });
                     
+                    txMem.oncomplete = () => {
+                        if (window.refreshMembersCache) window.refreshMembersCache();
+                    };
+
                     // Segarkan layar profil jika pelanggan sedang aktif di layar
                     if (activeCustomerProfile) {
                         memStore.get(activeCustomerProfile.phone).onsuccess = (ev) => {
@@ -4279,8 +4689,13 @@ window.getPendingSyncItemsCount = async function() {
 };
 
 window.runBackgroundSync = async function(waitForAll = false) {
+    if (!waitForAll && !window.hasPendingLocalData) {
+        return true;
+    }
+
     if (!navigator.onLine) {
         let pCount = await window.getPendingSyncItemsCount();
+        window.hasPendingLocalData = pCount > 0;
         window.updatePendingSyncBadge(pCount);
         return false;
     }
@@ -4433,6 +4848,7 @@ window.runBackgroundSync = async function(waitForAll = false) {
         }
 
         let remaining = await window.getPendingSyncItemsCount();
+        window.hasPendingLocalData = remaining > 0;
         window.updatePendingSyncBadge(remaining);
         return remaining === 0;
     } finally {
@@ -5061,8 +5477,12 @@ window.onload = async () => {
     }
     // ------------------------------------------------
 
+    window.refreshMembersCache();
     checkExpiredShifts();
     window.syncMasterData();
+    if (window.tryAutoReconnectPairedPrinter) {
+        window.tryAutoReconnectPairedPrinter(true);
+    }
     
     document.addEventListener("mousedown", function(e) {
         let resBox = document.getElementById('autocomplete-results');
@@ -5071,8 +5491,12 @@ window.onload = async () => {
         }
     });
 
-    window.setInterval(window.runBackgroundSync, 5000); 
-    window.setInterval(window.syncMasterData, 30000); 
+    window.setInterval(() => window.runBackgroundSync(false), 5000); 
+    window.setInterval(() => {
+        if (Date.now() - (window.lastUserInteraction || 0) >= 2500) {
+            window.syncMasterData();
+        }
+    }, 60000); 
     window.setInterval(checkExpiredShifts, 60000);
     window.setInterval(() => window.checkForAppUpdate(false), 60000);
     document.addEventListener("visibilitychange", () => {
@@ -5126,6 +5550,9 @@ window.initMobilePosWizard = function() {
     const style = document.createElement("style");
     style.id = "mobile-pos-wizard-style";
     style.textContent = `
+        button, .product-card, .cat-btn, .antrean-btn, .ws-tab, .mob-step-pill, .autocomplete-item {
+            touch-action: manipulation;
+        }
         #mobile-wizard-stepper, #mobile-step2-footer, #mobile-step3-footer,
         #mobile-step2-custbar, #mobile-step3-header, #mobile-step1-nextbar,
         #mobile-step3-emptybar, .mob-card-qty-badge, #mob-menu-toggle-btn { display: none; }
