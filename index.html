@@ -96,7 +96,7 @@
 
  
 
-        #glass-overlay { position: absolute; top: 75px; left: 0; width: 100%; height: calc(100% - 75px); background: rgba(255,255,255,0.8); backdrop-filter: blur(5px); z-index: 20; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; transition: opacity 0.3s; padding: 20px; }
+        #glass-overlay { position: absolute; top: 75px; left: 0; width: 100%; height: calc(100% - 75px); background: rgba(248,249,250,0.94); z-index: 20; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 20px; }
 
         
 
@@ -108,11 +108,9 @@
 
         
 
-        #product-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 15px; padding: 20px; overflow-y: auto; background: #f8f9fa; flex: 1; align-content: start; }
-
-        .product-card { background: #fff; border: 1px solid #eee; border-radius: 12px; text-align: center; box-shadow: 0 4px 10px rgba(0,0,0,0.05); padding: 15px; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; transition: transform 0.1s, box-shadow 0.1s;}
-
-        .product-card:active { transform: scale(0.96); box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        #product-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 15px; padding: 20px; overflow-y: auto; background: #f8f9fa; flex: 1; align-content: start; contain: layout style; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+        .product-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; text-align: center; padding: 15px; cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; contain: layout style; }
+        .product-card:active { transform: scale(0.97); background: #f0f7ff; }
 
         .price-badge { background: #e8f4f8; color: #2980b9; font-weight: bold; padding: 6px 12px; border-radius: 20px; display: inline-block; margin-top: 10px;}
 
@@ -124,7 +122,7 @@
 
         #promo-indicator { background: #f1c40f; color: #856404; font-size: 12px; padding: 4px 8px; border-radius: 12px; font-weight: bold; }
 
-        #cart-items { flex: 1; padding: 15px; overflow-y: auto; }
+        #cart-items { flex: 1; padding: 15px; overflow-y: auto; contain: layout style; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 
         .cart-item { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px dashed #ccc; font-size: 15px; }
 
@@ -142,7 +140,7 @@
 
         .ticket-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 15px; }
 
-        .ticket-card { background: white; padding: 15px; border-radius: 8px; border-left: 5px solid #f39c12; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .ticket-card { background: white; padding: 15px; border-radius: 8px; border: 1px solid #e2e8f0; border-left: 5px solid #f39c12; content-visibility: auto; contain-intrinsic-size: auto 120px; }
 
         .ticket-card.ready { border-left-color: #2ecc71; }
 
@@ -180,7 +178,7 @@
 
         .history-list { border: 1px solid #ddd; border-radius: 8px; overflow: hidden; margin-top: 15px; }
 
-        .history-row { display: flex; justify-content: space-between; padding: 12px 15px; border-bottom: 1px solid #eee; background: white; align-items: center; flex-wrap: wrap; gap: 10px;}
+        .history-row { display: flex; justify-content: space-between; padding: 12px 15px; border-bottom: 1px solid #eee; background: white; align-items: center; flex-wrap: wrap; gap: 10px; content-visibility: auto; contain-intrinsic-size: auto 64px; }
 
         .history-row:last-child { border-bottom: none; }
 
