@@ -1,7 +1,7 @@
 const API_URL = "https://script.google.com/macros/s/AKfycbxlnwV3YcT6yxvH-tsi-EmhKx0Uofkek18xgyamYollFdrALjePua4WcLfwrQfy0bYm/exec";
 const DB_NAME = "GriyaLaundry_POS";
 
-const APP_VERSION = 38; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
+const APP_VERSION = 39; // Naikkan angka ini bersamaan dengan app.js?v=XX di index.html
 const DB_VERSION = 34;
 
 let db;
@@ -57,6 +57,37 @@ window.hasPendingLocalData = true;
 
 window.markLocalDirty = function() {
     window.hasPendingLocalData = true;
+};
+
+window.pruneOldSyncedData = function(daysToKeep = 7) {
+    if (!db) return;
+    const cutoff = Date.now() - daysToKeep * 24 * 60 * 60 * 1000;
+    const pruneStore = (storeName, keyField, shouldDelete) => {
+        try {
+            const tx = db.transaction([storeName], "readwrite");
+            const store = tx.objectStore(storeName);
+            store.openCursor().onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (!cursor) return;
+                const rec = cursor.value;
+                const ts = new Date(rec.timestamp || 0).getTime();
+                if (ts > 0 && ts < cutoff && shouldDelete(rec)) {
+                    cursor.delete();
+                }
+                cursor.continue();
+            };
+        } catch (err) {}
+    };
+
+    pruneStore("orders", "orderId", o =>
+        o.syncStatus === "Synced" &&
+        o.orderStatus !== "Processing" &&
+        o.orderStatus !== "Ready for Pickup" &&
+        !(o.hotelPiutangAmount > 0) &&
+        !(o.tamuPiutangAmount > 0)
+    );
+    pruneStore("expenses", "expenseId", ex => ex.syncStatus === "Synced");
+    pruneStore("coin_retrievals", "retrievalId", cr => cr.syncStatus === "Synced");
 };
 
 window.refreshMembersCache = function() {
@@ -3303,12 +3334,10 @@ window.finalizeOrder = async function(shouldPrint) {
             } else { alert("⚠️ Printer Bluetooth belum terhubung! Order berhasil direkam."); }
         } else { alert("✅ Order berhasil direkam!"); }
 
-        window.clearCart(true); 
-        window.renderActiveTickets(); 
-        window.renderPiutangTickets(); 
-        window.switchWorkspace('new'); 
-        window.lockMenu(); 
-        window.runBackgroundSync();
+        window.clearCart(true);
+        let mod = document.getElementById("review-modal"); if(mod) mod.classList.add("hidden");
+        window.renderActiveTickets(); window.renderPiutangTickets(); window.switchWorkspace('new'); window.lockMenu();
+        setTimeout(() => window.runBackgroundSync(false), 1500);
 
         // Buka kembali gembok setelah seluruh proses selesai
         window.isOrderFinalizing = false;
@@ -3346,56 +3375,65 @@ window.saveMemberToDB = function(profile) {
 // ==========================================
 
 window.renderActiveTickets = function() {
-    const grid = document.getElementById("ticket-grid-container"); if(!grid) return;
-    grid.innerHTML = "";
-    
-    // Use .trim() to strip any invisible spaces from Google Sheets
-    let currentOutlet = String(window.getActiveOutlet()).trim();
-    let tickets = activeLaundryTickets.filter(t => 
-        (t.orderStatus === "Processing" || t.orderStatus === "Ready for Pickup") && 
+    const grid = document.getElementById("ticket-grid-container");
+    if (!grid) return;
+    const currentOutlet = String(window.getActiveOutlet()).trim();
+    const tickets = activeLaundryTickets.filter(t =>
+        (t.orderStatus === "Processing" || t.orderStatus === "Ready for Pickup") &&
         String(t.outlet || "Pusat").trim() === currentOutlet
     );
-    
-    // BULLETPROOF FIX: Force the tab badge to exactly match the rendered cards
-    let tc = document.getElementById("ticket-count"); 
-    if(tc) tc.innerText = tickets.length;
 
-    if(tickets.length === 0) return grid.innerHTML = "<p>Tidak ada cucian aktif.</p>";
-    
-    tickets.forEach((ticket) => {
+    const tc = document.getElementById("ticket-count");
+    if (tc) tc.innerText = tickets.length;
+
+    const sig = currentOutlet + "|" + tickets.map(t => `${t.orderId}:${t.orderStatus}:${t.customerName}`).join(",");
+    if (window._lastActiveTicketsSig === sig && grid.childNodes.length > 0) return;
+    window._lastActiveTicketsSig = sig;
+
+    if (tickets.length === 0) {
+        grid.innerHTML = "<p>Tidak ada cucian aktif.</p>";
+        return;
+    }
+
+    const html = tickets.map(ticket => {
         const isReady = ticket.orderStatus === "Ready for Pickup";
-        let receiptText = ticket.readableReceipt || (ticket.items ? ticket.items.map(i => `${i.qty % 1 !== 0 ? i.qty.toFixed(2) : i.qty}x ${i.name}`).join('\n') : "");
-        let expectedWashing = ticket.washingCoins || 0; 
-        
-        let buttonsHtml = !isReady ? `<button class="ticket-btn" style="background:#f39c12;" onclick="window.markTicketReady('${ticket.orderId}', ${expectedWashing})">Tandai Selesai Cuci</button>` : `<button class="ticket-btn" style="background:#2ecc71;" onclick="window.openSettlement('${ticket.orderId}', 0)">Ambil & Selesai</button>`;
-        grid.innerHTML += `<div class="ticket-card ${isReady ? 'ready' : ''}"><div class="ticket-card-info"><div class="ticket-header"><span>${ticket.customerName}</span> <span style="font-size:11px;">${ticket.orderId}</span></div><div style="font-size:13px; margin-bottom:10px; white-space:pre-wrap;">${receiptText}</div></div>${buttonsHtml}</div>`;
+        const receiptText = ticket.readableReceipt || (ticket.items ? ticket.items.map(i => `${i.qty % 1 !== 0 ? i.qty.toFixed(2) : i.qty}x ${i.name}`).join('\n') : "");
+        const expectedWashing = ticket.washingCoins || 0;
+        const buttonsHtml = !isReady
+            ? `<button class="ticket-btn" style="background:#f39c12;" onclick="window.markTicketReady('${ticket.orderId}', ${expectedWashing})">Tandai Selesai Cuci</button>`
+            : `<button class="ticket-btn" style="background:#2ecc71;" onclick="window.openSettlement('${ticket.orderId}', 0)">Ambil & Selesai</button>`;
+        return `<div class="ticket-card ${isReady ? 'ready' : ''}"><div class="ticket-header"><span>${ticket.customerName}</span> <span style="font-size:11px;">${ticket.orderId}</span></div><div style="font-size:13px; margin-bottom:10px; white-space:pre-wrap;">${receiptText}</div>${buttonsHtml}</div>`;
     });
+    grid.innerHTML = html.join("");
 };
 
 window.renderPiutangTickets = function() {
-    const grid = document.getElementById("piutang-grid-container"); if(!grid) return;
-    grid.innerHTML = "";
-    
-    // Use .trim() to strip any invisible spaces from Google Sheets
-    let currentOutlet = String(window.getActiveOutlet()).trim();
-    let tickets = activeLaundryTickets.filter(t => 
-        (t.hotelPiutangAmount > 0 || t.tamuPiutangAmount > 0) && 
+    const grid = document.getElementById("piutang-grid-container");
+    if (!grid) return;
+    const currentOutlet = String(window.getActiveOutlet()).trim();
+    const tickets = activeLaundryTickets.filter(t =>
+        (t.hotelPiutangAmount > 0 || t.tamuPiutangAmount > 0) &&
         String(t.outlet || "Pusat").trim() === currentOutlet
     );
-    
-    // BULLETPROOF FIX: Force the tab badge to exactly match the rendered cards
-    let pc = document.getElementById("piutang-count"); 
-    if(pc) pc.innerText = tickets.length;
 
-    if(tickets.length === 0) return grid.innerHTML = "<p>Tidak ada tagihan piutang aktif.</p>";
-    
-    tickets.forEach((ticket) => {
+    const pc = document.getElementById("piutang-count");
+    if (pc) pc.innerText = tickets.length;
+
+    const sig = currentOutlet + "|" + tickets.map(t => `${t.orderId}:${t.hotelPiutangAmount || 0}:${t.tamuPiutangAmount || 0}:${t.customerName}`).join(",");
+    if (window._lastPiutangTicketsSig === sig && grid.childNodes.length > 0) return;
+    window._lastPiutangTicketsSig = sig;
+
+    if (tickets.length === 0) {
+        grid.innerHTML = "<p>Tidak ada tagihan piutang aktif.</p>";
+        return;
+    }
+
+    const html = tickets.map(ticket => {
         const remaining = (ticket.hotelPiutangAmount || 0) + (ticket.tamuPiutangAmount || 0);
-        let btn = `<button class="ticket-btn" style="background:#e74c3c;" onclick="window.openPiutangPayment('${ticket.orderId}', ${remaining})">Bayar Piutang</button>`;
-        grid.innerHTML += `<div class="ticket-card"><div class="ticket-card-info"><div class="ticket-header"><span>${ticket.customerName}</span> <span style="font-size:11px;">${ticket.orderId}</span></div><div style="font-size:16px; font-weight:bold; margin-top:5px; color:#c0392b;">Sisa: Rp ${remaining.toLocaleString('id-ID')}</div></div>${btn}</div>`;
+        return `<div class="ticket-card"><div class="ticket-header"><span>${ticket.customerName}</span> <span style="font-size:11px;">${ticket.orderId}</span></div><div style="font-size:16px; font-weight:bold; margin-top:5px; color:#c0392b;">Sisa: Rp ${remaining.toLocaleString('id-ID')}</div><button class="ticket-btn" style="background:#e74c3c;" onclick="window.openPiutangPayment('${ticket.orderId}', ${remaining})">Bayar Piutang</button></div>`;
     });
+    grid.innerHTML = html.join("");
 };
-
 
 
 window.markTicketReady = function(orderId, expectedWashing) {
@@ -4416,18 +4454,24 @@ window.syncMasterData = async function(isSilent = false) {
             let savedOutlet = localStorage.getItem("selectedOutlet") || "Pusat";
 
             if (outletSel) {
-
-                outletSel.innerHTML = "";
-
-                window.availableOutlets.forEach(out => {
-
-                    let opt = document.createElement("option"); opt.value = out; opt.innerText = out;
-
-                    if (out === savedOutlet) opt.selected = true; outletSel.appendChild(opt);
-
-                });
-
-                outletSel.onchange = (e) => { 
+                const outSig = window.availableOutlets.join("|") + "::" + savedOutlet;
+                if (outletSel.dataset.outSig !== outSig) {
+                    outletSel.dataset.outSig = outSig;
+                    outletSel.innerHTML = window.availableOutlets
+                        .map(out => `<option value="${out}" ${out === savedOutlet ? "selected" : ""}>${out}</option>`)
+                        .join("");
+                    if (!outletSel.dataset.boundChange) {
+                        outletSel.dataset.boundChange = "1";
+                        outletSel.onchange = (e) => {
+                            let newOutlet = e.target.value;
+                            localStorage.setItem("selectedOutlet", newOutlet);
+                            window.currentOutlet = newOutlet;
+                            window.renderActiveTickets();
+                            window.renderPiutangTickets();
+                        };
+                    }
+                }
+            }
                     let newOutlet = e.target.value;
                     localStorage.setItem("selectedOutlet", newOutlet);
                     window.currentOutlet = newOutlet;
@@ -4458,28 +4502,20 @@ window.syncMasterData = async function(isSilent = false) {
             // Menambahkan kode untuk menyimpan Settings agar Promo Rules bisa dibaca tablet
 
             if (result.data.settings) {
-
-                let txSet = db.transaction(["settings"], "readwrite");
-
-                for (let k in result.data.settings) { txSet.objectStore("settings").put({ key: k, value: result.data.settings[k] }); }
-
-                let rawPinned = result.data.settings["Mobile_Pinned_Buttons"] !== undefined
-                    ? String(result.data.settings["Mobile_Pinned_Buttons"])
-                    : "Printer, Sync, Riwayat";
-                window.mobilePinnedButtons = rawPinned.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-                if (window.refreshMobileTopBarLayout) window.refreshMobileTopBarLayout();
-
+                const setSig = JSON.stringify(result.data.settings);
+                if (window._lastSettingsSig !== setSig) {
+                    window._lastSettingsSig = setSig;
+                    let txSet = db.transaction(["settings"], "readwrite");
+                    for (let k in result.data.settings) { txSet.objectStore("settings").put({ key: k, value: result.data.settings[k] }); }
+                }
             }
-
             if (result.data.staff) {
-                window.globalStaffCache = result.data.staff;
-                await new Promise(resolve => {
+                const staffSig = JSON.stringify(result.data.staff);
+                if (window._lastStaffSig !== staffSig) {
+                    window._lastStaffSig = staffSig;
                     let txStaff = db.transaction(["staff"], "readwrite");
-                    txStaff.objectStore("staff").clear();
                     result.data.staff.forEach(s => txStaff.objectStore("staff").put(s));
-                    txStaff.oncomplete = () => resolve();
-                    txStaff.onerror = () => resolve();
-                });
+                }
             }
 
             if (result.data.menu) { 
@@ -5493,10 +5529,11 @@ window.onload = async () => {
 
     window.setInterval(() => window.runBackgroundSync(false), 5000); 
     window.setInterval(() => {
-        if (Date.now() - (window.lastUserInteraction || 0) >= 2500) {
-            window.syncMasterData();
+        if (document.visibilityState === "visible" && Date.now() - (window.lastUserInteraction || 0) >= 5000) {
+            window.syncMasterData(true);
         }
-    }, 60000); 
+    }, 180000);
+    setTimeout(() => { if (window.pruneOldSyncedData) window.pruneOldSyncedData(7); }, 8000);
     window.setInterval(checkExpiredShifts, 60000);
     window.setInterval(() => window.checkForAppUpdate(false), 60000);
     document.addEventListener("visibilitychange", () => {
