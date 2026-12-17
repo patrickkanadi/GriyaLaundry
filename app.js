@@ -4472,22 +4472,6 @@ window.syncMasterData = async function(isSilent = false) {
                     }
                 }
             }
-                    let newOutlet = e.target.value;
-                    localStorage.setItem("selectedOutlet", newOutlet);
-                    window.currentOutlet = newOutlet;
-                    
-                    let tCount = activeLaundryTickets.filter(t => (t.orderStatus === "Processing" || t.orderStatus === "Ready for Pickup") && t.outlet === newOutlet).length;
-                    let pCount = activeLaundryTickets.filter(t => (t.hotelPiutangAmount > 0 || t.tamuPiutangAmount > 0) && t.outlet === newOutlet).length;
-                    
-                    let tc = document.getElementById("ticket-count"); if(tc) tc.innerText = tCount;
-                    let pc = document.getElementById("piutang-count"); if(pc) pc.innerText = pCount;
-                    
-                    if (!document.getElementById("pos-screen").classList.contains("hidden")) { 
-                        window.renderActiveTickets(); window.renderPiutangTickets(); 
-                    }
-                };
-
-            }
 
 
 
